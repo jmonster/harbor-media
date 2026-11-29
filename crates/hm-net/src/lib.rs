@@ -1,6 +1,7 @@
 //! Native adapter for `hm-core`.
 
 pub mod dht;
+pub mod loopback;
 pub mod node;
 pub mod rtc;
 pub mod store;

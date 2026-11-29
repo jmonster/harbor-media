@@ -97,6 +97,17 @@ pub enum Cmd {
     ReadDone { conn: u64, piece: u32, begin: u32, data: Vec<u8> },
     SendExtension { conn: u64, name: String, payload: Bytes },
     Stats { infohash: Hash, reply: oneshot::Sender<Vec<hm_core::torrent::PeerStats>> },
+    Stream { infohash: Hash, op: StreamOp },
+}
+
+/// A player's reads and playhead, for the deadline window.
+#[derive(Debug, Clone, Copy)]
+pub enum StreamOp {
+    Open { id: u64, file: usize, offset: u64 },
+    Advance { id: u64, offset: u64 },
+    Close { id: u64 },
+    Playhead { file: usize, offset: u64 },
+    Byterate { file: usize, bytes_per_sec: u64 },
 }
 
 #[derive(Clone)]
@@ -209,6 +220,26 @@ impl Node {
         let (reply, rx) = oneshot::channel();
         let _ = self.tx.send(Cmd::Stats { infohash, reply });
         rx.await.unwrap_or_default()
+    }
+
+    pub fn stream(&self, infohash: Hash, op: StreamOp) {
+        let _ = self.tx.send(Cmd::Stream { infohash, op });
+    }
+
+    /// Resolves once `piece` of `infohash` is verified (or the torrent is gone).
+    pub async fn wait_piece(&self, infohash: Hash, piece: u32) -> bool {
+        let mut events = self.events.subscribe();
+        loop {
+            match self.view(&infohash) {
+                Some(v) if v.have.get(piece as usize) => return true,
+                None => return false,
+                _ => {}
+            }
+            match events.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
     }
 
     pub fn view(&self, infohash: &Hash) -> Option<View> {
@@ -349,6 +380,17 @@ impl Actor {
                     e.t.send_extension(now, peer, &name, &payload);
                     self.drain(ih);
                 }
+            }
+            Cmd::Stream { infohash, op } => {
+                let Some(e) = self.torrents.get_mut(&infohash) else { return };
+                match op {
+                    StreamOp::Open { id, file, offset } => e.t.open_stream(now, id, file, offset),
+                    StreamOp::Advance { id, offset } => e.t.advance_stream(now, id, offset),
+                    StreamOp::Close { id } => e.t.close_stream(now, id),
+                    StreamOp::Playhead { file, offset } => e.t.set_playhead(now, file, offset),
+                    StreamOp::Byterate { file, bytes_per_sec } => e.t.set_byterate(file, bytes_per_sec),
+                }
+                self.drain(infohash);
             }
             Cmd::Stats { infohash, reply } => {
                 let stats = self.torrents.get(&infohash).map(|e| e.t.peer_stats()).unwrap_or_default();

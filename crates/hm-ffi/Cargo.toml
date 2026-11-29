@@ -1,0 +1,22 @@
+[package]
+name = "hm-ffi"
+description = "Harbor media for native apps (uniffi): the native node, publishing, and a loopback HTTP Range endpoint for the platform player."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+hm-core = { path = "../hm-core" }
+hm-net = { path = "../hm-net" }
+anyhow = "1"
+reqwest = { version = "0.13", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uniffi = { version = "=0.31.0", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+axum = "0.8"

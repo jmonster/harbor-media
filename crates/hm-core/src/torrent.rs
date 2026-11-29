@@ -940,7 +940,12 @@ impl Torrent {
     // -------------------------------------------------------------- closing
 
     fn close(&mut self, id: PeerId, reason: &'static str) {
-        if self.peer(id).is_some() {
+        if let Some(peer) = self.peer(id) {
+            // What was queued for the peer (such as a final `have`) goes out before the close.
+            if !peer.out.is_empty() {
+                let data = std::mem::take(&mut peer.out);
+                self.events.push_back(Event::Send { peer: id, data });
+            }
             self.events.push_back(Event::Close { peer: id, reason });
             self.remove_peer(id);
         }
