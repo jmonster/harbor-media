@@ -1,4 +1,4 @@
-import { expect, test, waitFor } from "./fixtures";
+import { expect, state, test, waitFor } from "./fixtures";
 
 const infohash = process.env.HM_INFOHASH!;
 const path = process.env.HM_PATH!;
@@ -35,6 +35,10 @@ test("killing the web seed doesn't stop playback: pieces keep coming over WebRTC
   const after: (string | null)[] = await page.evaluate(() => (window as any).harborMedia.snapshot().sources);
   const fresh = after.filter((s, i) => s != null && before[i] == null);
   expect(fresh.length).toBeGreaterThan(0);
-  expect(new Set(fresh)).toEqual(new Set([`node:${nodeBKey.slice(0, 8)}`]));
+  // Pieces node A had partly delivered when it died were finished by node B ("mixed"); every other new piece came from node B alone.
+  const fromB = fresh.filter((s) => s === `node:${nodeBKey.slice(0, 8)}`).length;
+  expect(fresh.every((s) => s === `node:${nodeBKey.slice(0, 8)}` || s === "mixed"), await state(page)).toBe(true);
+  expect(fresh.length - fromB).toBeLessThanOrEqual(8);
+  expect(fromB).toBeGreaterThan(0);
   expect(await page.evaluate(() => (window as any).harborMedia.snapshot().connections)).toBe(2);
 });

@@ -1,0 +1,35 @@
+# The D8 check: an XCUITest that drives Harbor's iOS development build in the
+# simulator. `scripts/hm check d8` generates the Xcode project from this file
+# into scratch. The runner app only hosts the test bundle; the test acts on
+# Harbor by its bundle identifier.
+name: HarborD8
+options:
+  bundleIdPrefix: media.harbor.check
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  Runner:
+    type: application
+    platform: iOS
+    sources: [Runner]
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      CODE_SIGNING_ALLOWED: NO
+  HarborUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [HarborUITests]
+    dependencies:
+      - target: Runner
+    settings:
+      TEST_TARGET_NAME: Runner
+      GENERATE_INFOPLIST_FILE: YES
+      CODE_SIGNING_ALLOWED: NO
+schemes:
+  HarborD8:
+    build:
+      targets:
+        HarborUITests: [test]
+    test:
+      targets: [HarborUITests]

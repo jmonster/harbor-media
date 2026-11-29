@@ -94,5 +94,8 @@ fn publish_until_published_then_play_ranges_over_loopback() {
             let body = r.bytes().await.unwrap();
             assert!(body[..] == video[start as usize..=end as usize], "range {start}-{end}");
         }
+        // A web page reaching the port under another name (DNS rebinding) is refused.
+        let r = http.get(&url).header("Host", "attacker.example").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 421);
     });
 }

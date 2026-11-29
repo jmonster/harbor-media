@@ -1,14 +1,22 @@
-// The milestone checks in the Safari app, through safaridriver (WebDriver).
-// Playwright drives WebKit, not Safari itself. Usage: node tests/safari.mjs <d1|d2|d4|d5|d7>
-// with the same HM_* environment the Playwright specs read.
+// The milestone checks in the browsers themselves through WebDriver: the Safari
+// app (safaridriver) and Firefox (geckodriver, headless). Playwright drives its
+// own WebKit build, not Safari, and its Firefox build lags the installed one.
+// Usage: node tests/webdriver.mjs <safari|firefox> <d1|d2|d4|d5|d7> with the
+// same HM_* environment the Playwright specs read.
 import { Builder } from "selenium-webdriver";
+import firefox from "selenium-webdriver/firefox.js";
 import safari from "selenium-webdriver/safari.js";
 
 const env = process.env;
 const base = env.HM_BASE;
-const milestone = process.argv[2];
+const [browser, milestone] = process.argv.slice(2);
+const label = { safari: "Safari", firefox: "Firefox" }[browser];
 
 async function session() {
+  if (browser === "firefox") {
+    // A fresh profile per session (geckodriver's default), so OPFS and the service worker start empty.
+    return new Builder().forBrowser("firefox").setFirefoxOptions(new firefox.Options().addArguments("-headless")).build();
+  }
   return new Builder().forBrowser("safari").setSafariOptions(new safari.Options()).build();
 }
 
@@ -112,12 +120,12 @@ const scenarios = {
     await click("//*[text()='Create new identity']");
     await waitFor(driver, `() => !!document.querySelector('input[placeholder="Enter display name"]')`);
     const name = await driver.findElement({ css: 'input[placeholder="Enter display name"]' });
-    await name.sendKeys(`Safari ${Date.now().toString(36)}`);
+    await name.sendKeys(`${label} ${Date.now().toString(36)}`);
     await click("//*[text()='Continue']");
     await waitFor(driver, `() => [...document.querySelectorAll('[aria-label="New post"]')].some((e) => e.offsetParent)`, undefined, 60_000);
     await driver.executeScript(() => [...document.querySelectorAll('[aria-label="New post"]')].find((e) => e.offsetParent).click());
     await waitFor(driver, `() => !!document.querySelector('[data-testid="composeSubmit"]')`);
-    await (await driver.findElement({ css: 'textarea[placeholder="What\'s on your mind?"], [placeholder="What\'s on your mind?"]' })).sendKeys("A Safari clip");
+    await (await driver.findElement({ css: 'textarea[placeholder="What\'s on your mind?"], [placeholder="What\'s on your mind?"]' })).sendKeys(`A ${label} clip`);
     await (await driver.findElement({ css: '[data-testid="composer-attach-video-input"]' })).sendKeys(env.HM_CLIP);
     await driver.executeScript(() => document.querySelector('[data-testid="composeSubmit"]').click());
     await waitFor(driver, `() => [...document.querySelectorAll('*')].some((e) => e.childElementCount === 0 && e.textContent === 'Published')`, undefined, 60_000);
@@ -126,17 +134,17 @@ const scenarios = {
 };
 
 const run = scenarios[milestone];
-if (!run) {
-  console.error(`usage: safari.mjs <${Object.keys(scenarios).join("|")}>`);
+if (!run || !label) {
+  console.error(`usage: webdriver.mjs <safari|firefox> <${Object.keys(scenarios).join("|")}>`);
   process.exit(2);
 }
 const driver = await session();
 const started = Date.now();
 try {
   await run(driver);
-  console.log(`Safari ${milestone}: passed (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+  console.log(`${label} ${milestone}: passed (${((Date.now() - started) / 1000).toFixed(1)} s)`);
 } catch (error) {
-  console.error(`Safari ${milestone}: failed: ${error.message}`);
+  console.error(`${label} ${milestone}: failed: ${error.message}`);
   process.exitCode = 1;
 } finally {
   await driver.quit();

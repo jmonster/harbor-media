@@ -233,11 +233,19 @@ export class Owner {
     // An empty bitfield means every piece.
     const swarm = new Swarm(torrent, false, new Uint8Array(0), true, seed, this.peerId);
     const infohash = swarm.infohash();
-    if (this.swarms.has(infohash)) {
+    const leaf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+    const existing = this.open_.get(infohash);
+    if (existing || this.swarms.has(infohash)) {
       swarm.free();
+      // Already open to watch (the same video is in a post on screen): it seeds from these files now.
+      if (existing && !existing.sourceFiles) {
+        existing.sourceFiles = existing.files.map((f) => files.find((file) => file.name === leaf(f.path))!);
+        existing.swarm.haveEverything(now());
+        existing.sources = existing.sources.map((s) => s ?? "stored");
+        this.pump(existing);
+      }
       return infohash;
     }
-    const leaf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
     const ctx: Ctx = {
       infohash,
       swarm,
@@ -278,7 +286,24 @@ export class Owner {
         const contact = (await (await fetch(`${origin}/media/node.json`)).json()) as Contact;
         ctx.nodeOrigins.set(contact.key, origin);
         await this.joinNode(ctx, contact);
+        // The node may have held every piece before this call (it was already connected, as a seed).
+        this.reportSeeded(ctx);
       })().catch((error) => console.warn("seeding to", origin, error));
+    }
+  }
+
+  /** Reports each server whose node is connected and holds every piece, once. */
+  private reportSeeded(ctx: Ctx) {
+    const total = ctx.swarm.pieceCount();
+    for (const p of ctx.swarm.peerStats() as { id: number; pieces: number }[]) {
+      if (p.pieces !== total) continue;
+      const label = ctx.labels.get(p.id) ?? "";
+      const key = [...ctx.nodeOrigins.keys()].find((k) => label === `node:${k.slice(0, 8)}`);
+      const origin = key && ctx.nodeOrigins.get(key);
+      if (origin && !ctx.published.has(origin)) {
+        ctx.published.add(origin);
+        ctx.onPublished?.(origin);
+      }
     }
   }
 
@@ -707,16 +732,9 @@ export class Owner {
         if (ev.name === "hm_signal" && ctx.labels.get(ev.peer)?.startsWith("node:")) this.onSignal(ctx, ev.peer, ev.payload);
         if (ev.name === "hm_dht" && ctx.labels.get(ev.peer)?.startsWith("node:")) this.onDht(ctx, ev.payload);
         break;
-      case "peerSeed": {
-        const label = ctx.labels.get(ev.peer) ?? "";
-        const key = [...ctx.nodeOrigins.keys()].find((k) => label === `node:${k.slice(0, 8)}`);
-        const origin = key && ctx.nodeOrigins.get(key);
-        if (origin && !ctx.published.has(origin)) {
-          ctx.published.add(origin);
-          ctx.onPublished?.(origin);
-        }
+      case "peerSeed":
+        this.reportSeeded(ctx);
         break;
-      }
       case "peerReady": {
         // Ask the first node that speaks hm_dht for the author's list.
         const author = this.authors.get(ctx.infohash);
@@ -849,6 +867,17 @@ export class Owner {
       authorList: ctx.authorList,
       authorListError: ctx.authorListError,
     };
+  }
+
+  /** Every open swarm in brief, for diagnostics. */
+  summary() {
+    return [...this.open_.values()].map((ctx) => ({
+      infohash: ctx.infohash,
+      seeding: !!ctx.sourceFiles,
+      peers: (ctx.swarm.peerStats() as any[]).map((p) => `${ctx.labels.get(p.id) ?? p.id} ${p.pieces}/${ctx.swarm.pieceCount()} up ${p.uploaded}`),
+      nodes: [...ctx.nodeOrigins.values()],
+      published: [...ctx.published],
+    }));
   }
 
   publishState(ctx: Ctx) {

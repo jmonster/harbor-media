@@ -25,13 +25,16 @@ const CHUNK: u64 = 256 * 1024;
 struct Loopback {
     node: Node,
     next: AtomicU64,
+    /// The `Host` header the platform player sends; any other (a web page
+    /// reaching this port through DNS rebinding) is refused.
+    host: String,
 }
 
 /// Serves the endpoint on `127.0.0.1` and returns its address.
 pub async fn serve(node: Node, port: u16) -> Result<SocketAddr> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
     let addr = listener.local_addr()?;
-    let state = Arc::new(Loopback { node, next: AtomicU64::new(1 << 40) });
+    let state = Arc::new(Loopback { node, next: AtomicU64::new(1 << 40), host: addr.to_string() });
     let app = Router::new().route("/media/{infohash}/{*path}", get(media).head(media)).with_state(state);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -65,6 +68,9 @@ impl Drop for ReadGuard {
 }
 
 async fn media(State(lb): State<Arc<Loopback>>, method: Method, Path((ih, path)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(lb.host.as_str()) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
     let Some(infohash) = metainfo::parse_hex::<32>(&ih) else { return StatusCode::NOT_FOUND.into_response() };
     let Some(view) = lb.node.view(&infohash) else { return StatusCode::NOT_FOUND.into_response() };
     let meta = view.meta.clone();

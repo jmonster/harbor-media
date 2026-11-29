@@ -275,3 +275,28 @@ fn a_peer_that_never_answers_hash_requests_does_not_stall_verification() {
     assert!(now > 15_000, "the first hash request went to the silent peer (it had the shortest queue) and waited out its timeout");
     assert_eq!(leecher.files[0], a);
 }
+
+#[test]
+fn a_viewer_that_gains_the_files_seeds_every_piece() {
+    let a = content(1_000_000, 9);
+    let meta = torrent_of(&[("v.mp4", &a)], 64 * 1024);
+    // Opened to watch, nothing fetched; then the publisher's own files back every piece.
+    let mut publisher = Node::new(meta.clone(), None, Fetch::Streaming, 1);
+    publisher.files = vec![a.clone()];
+    let mut leecher = Node::new(meta, None, Fetch::Everything, 2);
+    let pp = publisher.t.add_peer(0);
+    let pl = leecher.t.add_peer(0);
+    let links = [(0, pp, 1, pl)];
+    pump(&mut [&mut publisher, &mut leecher], &links, None, 0);
+    publisher.t.have_everything(0);
+    assert!(publisher.t.complete());
+    let mut now = 0;
+    while !leecher.t.complete() && now < 60_000 {
+        pump(&mut [&mut publisher, &mut leecher], &links, None, now);
+        now += 1000;
+        publisher.t.tick(now);
+        leecher.t.tick(now);
+    }
+    assert!(leecher.t.complete(), "the haves reached the peer and it fetched everything");
+    assert_eq!(leecher.files[0], a);
+}

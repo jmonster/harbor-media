@@ -47,6 +47,7 @@ This repository is standalone. It decorates Harbor and is not a fork: the engine
 | `scripts/hm demo <milestone>` | Run a milestone's demo; prints the URL. |
 | `scripts/hm check <milestone>` | Run a milestone's automated check (Playwright in Google Chrome and WebKit; D2 also runs `scripts/libtorrent-interop.py` with Homebrew's `libtorrent-rasterbar` under `python3.15`). |
 | `scripts/hm test native` | Every native crate's tests. |
+| `scripts/hm safari <milestone>` / `scripts/hm firefox <milestone>` | D1, D2, D4, D5 or D7 in the Safari app (safaridriver) or the installed Firefox (geckodriver, headless) through `web/tests/webdriver.mjs`. |
 
 D4 runs real Polycentric servers built from the sibling clone `../polycentric` (its `Media` proto change, the identity tool's `post` command and `HARBOR_LISTEN` live there) over a scratch Postgres 18 cluster from Homebrew (`postgresql@18`). The servers get placeholder blob-store settings; media posts carry no blobs. `hm publish` posts through `polycentric-identity` (Polycentric's own event construction and signing) and seeds to each server's node until a `have` completes its bitfield.
 
@@ -55,6 +56,12 @@ D5 runs a private mainline DHT among the nodes (`--dht <addr> --dht-root` on the
 D7 runs Harbor web from the clone (`npx expo start --web`) with `EXPO_PUBLIC_HARBOR_SEED_SERVERS` pointing at two nodes started with `--upstream` (each proxies everything outside `/media/*` to its Polycentric server, whose `HARBOR_SERVER_NAME` is the node's origin, as behind the production reverse proxy). `scripts/hm build` writes Harbor's copy of the browser package to `$HM_TMP/harbor-web` (`/hm-sw.js` and `/hm/*`) and the D7 commands copy it into `apps/harbor/public/`, where it is ignored. Building Harbor's web dependencies needs wasm-bindgen-cli 0.2.130 on `PATH` (installed under `$HM_TMP/../cache/wasm-bindgen-0.2.130`), separate from the 0.2.126 harbor-media uses.
 
 D8: `crates/hm-ffi` is the native API (uniffi). `scripts/hm ios-module` builds it for iOS device and simulator into `HarborMediaFFI.xcframework`, generates its Swift bindings, and installs both into Harbor's local Expo module `apps/harbor/modules/harbor-media/ios/` (ignored build output there). Apps build `hm-net` without its default `webrtc-direct` and `utp` features: `webrtc-rs` (through `nix`) and `librqbit-utp` (through its socket crate) do not build for iOS, so apps reach nodes over TCP. Harbor iOS needs the Polycentric SDK built for iOS first (`npx ubrn build ios --and-generate` in `packages/js/react-native-sdk`), then `expo prebuild -p ios`, `pod install` (with a UTF-8 locale) and `xcodebuild`. `scripts/hm demo d8` runs the servers and Metro (port 8081) for the development build; open it in the simulator with `harbor.dev://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081`. Native Harbor speaks gRPC over HTTP/2 without TLS, so `--upstream` forwards HTTP/2 as HTTP/2 with trailers. This Mac has no Android SDK.
+
+D4 also deletes the post on server A (`polycentric-identity delete`): node A, rechecking every 2 s (`--recheck-secs`), unpins it while node B keeps it and a browser plays it from node B. Nodes bound what they pin per identity (`--quota`) and in all (`--capacity`).
+
+D8's check (`scripts/hm check d8`) rebuilds the iOS module and Harbor's development build into `$HM_TMP/../polycentric/DerivedData`, generates the XCUITest project from `ios-tests/project.yml` (xcodegen) into `$HM_TMP/ios-tests`, boots the `iPhone 17 Pro Max` simulator (`HM_D8_DEVICE`), adds the fixture to its Photos, runs the D8 servers and Metro, and runs `D8/testPublish`, then reinstalls Harbor and runs `D8/testPlayFromNetwork`.
+
+`docs/audit.md` records the production audit: findings by severity, their fixes and proofs, what remains and what is unproven.
 
 Browser checks drive Google Chrome (Playwright's Chromium lacks H.264/AAC) and Playwright's WebKit, each page in its own persistent profile (WebKit offers OPFS only outside ephemeral sessions). Page state for checks comes from `window.harborMedia.snapshot()`, which is synchronous: Playwright's `waitForFunction` does not await async predicates.
 

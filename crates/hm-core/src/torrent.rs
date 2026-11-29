@@ -298,6 +298,26 @@ impl Torrent {
         self.refresh_all(self.now);
     }
 
+    /// Every piece's bytes became available outside the swarm (the publisher
+    /// picked the files this torrent was made from, after it was opened to
+    /// watch): mark them verified and tell every peer.
+    pub fn have_everything(&mut self, now: u64) {
+        self.now = now;
+        let missing: Vec<u32> = (0..self.picker.len()).filter(|&p| !self.have_piece(p)).collect();
+        for p in missing {
+            self.buffers.remove(&p);
+            self.awaiting_hash.remove(&p);
+            self.picker.piece_verified(p);
+            self.broadcast_have(p);
+        }
+        if !self.completed {
+            self.completed = true;
+            self.events.push_back(Event::Complete);
+        }
+        self.refresh_all(now);
+        self.flush();
+    }
+
     /// Pieces replicated in the background while streaming (0 turns it off).
     pub fn set_replicate(&mut self, pieces: usize) {
         self.picker.replicate = pieces;

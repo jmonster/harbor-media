@@ -14,10 +14,12 @@ export type Started = {
   publish: (files: File[], name: string, onProgress?: (done: number, total: number) => void) => Promise<Published>;
   /** Seeds a published torrent to each server's node; `onPublished(origin)` once that node holds every piece. */
   seedTo: (infohash: string, origins: string[], onPublished: (origin: string) => void) => Promise<void>;
+  /** Requests waiting on the owner window, with the last reply each got (diagnostics). */
+  requests: () => { type: string; id: string; last?: string }[];
 };
 
 type Request = Extract<Broadcast, { type: "publish" } | { type: "seed" }>;
-type Pending = { message: Request; onReply: (reply: Broadcast) => void };
+type Pending = { message: Request; onReply: (reply: Broadcast) => void; last?: string };
 
 export async function startHarborMedia(urls: { worker: string; storage: string; wasm?: string; hasher?: string }): Promise<Started> {
   let owner: Owner | undefined;
@@ -60,7 +62,11 @@ export async function startHarborMedia(urls: { worker: string; storage: string; 
     if (msg.type === "owner-ready") {
       for (const w of watched) channel.postMessage(w);
       for (const p of pending.values()) channel.postMessage(p.message);
-    } else if ("id" in msg) pending.get(msg.id)?.onReply(msg);
+    } else if ("id" in msg) {
+      const p = pending.get(msg.id);
+      if (p) p.last = msg.type;
+      p?.onReply(msg);
+    }
   };
   const ask = (message: Request, onReply: (reply: Broadcast, finish: () => void) => void) => {
     const finish = () => pending.delete(message.id);
@@ -69,6 +75,7 @@ export async function startHarborMedia(urls: { worker: string; storage: string; 
   };
   return {
     owner: () => owner,
+    requests: () => [...pending.values()].map((p) => ({ type: p.message.type, id: p.message.id, last: p.last })),
     watch: (w) => {
       const msg: Watch = { type: "watch", ...w };
       watched.push(msg);

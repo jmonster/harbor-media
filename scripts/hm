@@ -238,9 +238,50 @@ start_d8() {
   echo "Metro did not start; see $HM_TMP/harbor-metro.log" >&2; return 1
 }
 
+# D8's simulator: a dedicated iPhone, booted for the check and shut down after it.
+D8_DEVICE="${HM_D8_DEVICE:-iPhone 17 Pro Max}"
+HARBOR_DD="$HM_TMP/../polycentric/DerivedData"
+HARBOR_APP="$HARBOR_DD/Build/Products/Debug-iphonesimulator/HarborDev.app"
+D8_UDID=""
+
+# Harbor's iOS development build for the simulator, over the current harbor-media module.
+build_harbor_ios() {
+  build_ios_module
+  (cd ../polycentric/apps/harbor/ios && LANG=en_US.UTF-8 xcodebuild -quiet -workspace HarborDev.xcworkspace -scheme HarborDev \
+    -configuration Debug -sdk iphonesimulator -destination "id=$D8_UDID" -derivedDataPath "$HARBOR_DD" build)
+}
+
+# Installs Harbor fresh on the D8 simulator and opens it at Metro's bundle.
+d8_open_harbor() {
+  xcrun simctl terminate "$D8_UDID" org.futo.polycentric.dev 2>/dev/null || true
+  xcrun simctl uninstall "$D8_UDID" org.futo.polycentric.dev
+  xcrun simctl install "$D8_UDID" "$HARBOR_APP"
+  # expo-dev-client's onboarding sheet and menu open over the app on a fresh install; neither is in the accessibility tree.
+  xcrun simctl spawn "$D8_UDID" defaults write org.futo.polycentric.dev EXDevMenuIsOnboardingFinished -bool YES
+  xcrun simctl spawn "$D8_UDID" defaults write org.futo.polycentric.dev EXDevMenuShowsAtLaunch -bool NO
+  # Its floating Tools button sits over Harbor's Post button.
+  xcrun simctl spawn "$D8_UDID" defaults write org.futo.polycentric.dev EXDevMenuShowFloatingActionButton -bool NO
+  xcrun simctl openurl "$D8_UDID" "harbor.dev://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
+}
+
+# Runs one test of ios-tests/HarborUITests/D8.swift on the D8 simulator.
+d8_test() {
+  xcodebuild -quiet -project "$HM_TMP/ios-tests/HarborD8.xcodeproj" -scheme HarborD8 -destination "id=$D8_UDID" \
+    -derivedDataPath "$HM_TMP/ios-tests/dd" -only-testing:"HarborUITests/D8/$1" test-without-building
+}
+
 PIDS=()
 STOP_PG=""
-trap 'for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null; done; [[ -n "$STOP_PG" ]] && "$PG_BIN/pg_ctl" -D "$STOP_PG" stop -m fast >/dev/null 2>&1; true' EXIT
+# Stops everything a command started. Runs without errexit: a process a check already killed must not stop the rest.
+cleanup() {
+  local status=$?
+  set +e
+  for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null; done
+  [[ -n "$STOP_PG" ]] && "$PG_BIN/pg_ctl" -D "$STOP_PG" stop -m fast >/dev/null 2>&1
+  [[ -n "$D8_UDID" ]] && xcrun simctl shutdown "$D8_UDID" >/dev/null 2>&1
+  exit "$status"
+}
+trap cleanup EXIT
 
 playwright() {
   (cd web && HM_TMP="$HM_TMP" npx playwright test "$@")
@@ -256,27 +297,28 @@ case "${1:-}" in
       *) usage ;;
     esac ;;
   build) build_native; build_web ;;
-  safari)
-    # The checks in the Safari app through safaridriver (Develop → Allow remote automation must be on).
+  safari|firefox)
+    # The checks in the Safari app (Develop → Allow Remote Automation must be on) or in Firefox (geckodriver, headless).
     build_native; build_web
-    sf() { (cd web && node tests/safari.mjs "$@"); }
+    browser="$1"
+    wd() { (cd web && node tests/webdriver.mjs "$browser" "$@"); }
     case "${2:-}" in
-      d1) start_d1 18080; HM_BASE="$BASE" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" sf d1 ;;
+      d1) start_d1 18080; HM_BASE="$BASE" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" wd d1 ;;
       d2)
         start_node A 18080 16881 16882 --web "$WEB_OUT"
         start_node B 18090 16891 16892 --no-web-seed
         HM_BASE="http://127.0.0.1:18080" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" HM_NODE_B="http://127.0.0.1:18090" \
-          HM_NODE_B_KEY="$NODE_B_KEY" HM_WEBSEED_PID="$NODE_A_PID" sf d2 ;;
+          HM_NODE_B_KEY="$NODE_B_KEY" HM_WEBSEED_PID="$NODE_A_PID" wd d2 ;;
       d4)
         build_polycentric; start_d4 18000
-        HM_BASE="http://127.0.0.1:18081" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_INFOHASH="$INFOHASH" sf d4 ;;
+        HM_BASE="http://127.0.0.1:18081" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_INFOHASH="$INFOHASH" wd d4 ;;
       d5)
         build_polycentric; start_d4 18000
         HM_BASE="http://127.0.0.1:18083" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_MEDIA="http://127.0.0.1:18081" \
-          HM_INFOHASH="$INFOHASH" HM_POLYCENTRIC_PIDS="$POLY_PIDS" sf d5 ;;
+          HM_INFOHASH="$INFOHASH" HM_POLYCENTRIC_PIDS="$POLY_PIDS" wd d5 ;;
       d7)
         build_polycentric; start_d7 18000 18100
-        HM_HARBOR="http://127.0.0.1:18100" HM_CLIP="$(fixture_video)" sf d7 ;;
+        HM_HARBOR="http://127.0.0.1:18100" HM_CLIP="$(fixture_video)" wd d7 ;;
       *) usage ;;
     esac ;;
   ios-module) build_ios_module ;;
@@ -390,6 +432,27 @@ PY
           wait 2>/dev/null || true
           PIDS=()
         done ;;
+      d8)
+        build_polycentric
+        D8_UDID="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; n=sys.argv[1]; print(next(d["udid"] for r in json.load(sys.stdin)["devices"].values() for d in r if d["name"]==n))' "$D8_DEVICE")"
+        xcrun simctl bootstatus "$D8_UDID" -b >/dev/null
+        build_harbor_ios
+        (cd ios-tests && xcodegen --spec project.yml --project "$HM_TMP/ios-tests" --quiet)
+        xcodebuild -quiet -project "$HM_TMP/ios-tests/HarborD8.xcodeproj" -scheme HarborD8 -destination "id=$D8_UDID" -derivedDataPath "$HM_TMP/ios-tests/dd" build-for-testing
+        xcrun simctl addmedia "$D8_UDID" "$(fixture_video)"
+        start_d8 18000
+        # The author publishes; Published means both nodes hold every piece.
+        d8_open_harbor
+        d8_test testPublish
+        infohash="$("$PG_BIN/psql" -h 127.0.0.1 -p $PG_PORT -U postgres -d harbor_media_a -Atc "select encode(infohash, 'hex') from media")"
+        for node in 18081 18082; do
+          status="$(curl -sf "http://127.0.0.1:$node/media/$infohash.json")"
+          python3 -c 'import json,sys; s=json.loads(sys.argv[1]); sys.exit(s["have"]!=s["pieces"] or s["pieces"]==0)' "$status" || { echo "node $node holds $status" >&2; exit 1; }
+          echo "node $node: $status"
+        done
+        # A fresh install (nothing stored) finds the post on its server and plays it from the nodes.
+        d8_open_harbor
+        d8_test testPlayFromNetwork ;;
       d3)
         projects=(chromium webkit)
         [[ "${3:-}" == --project=* ]] && projects=("${3#--project=}") && set -- "${@:1:2}" "${@:4}"

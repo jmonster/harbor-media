@@ -178,6 +178,12 @@ impl Swarm {
         Ok(Swarm { t: Torrent::new(meta, have, config) })
     }
 
+    /// The publisher's own files back every piece: mark them all verified.
+    #[wasm_bindgen(js_name = haveEverything)]
+    pub fn have_everything(&mut self, now: f64) {
+        self.t.have_everything(now as u64);
+    }
+
     /// Pieces replicated in the background while streaming; 0 when storage is bounded.
     #[wasm_bindgen(js_name = setReplicate)]
     pub fn set_replicate(&mut self, pieces: u32) {
