@@ -1,0 +1,4 @@
+#!/bin/sh
+# Hash calls need a listed reader (hash-allowlist).
+root="$(git rev-parse --show-toplevel)"
+exec python3 "$root/scripts/check-hashes.py" "$root"

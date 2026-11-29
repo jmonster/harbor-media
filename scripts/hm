@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The command wrapper: builds, demos and checks. See AGENTS.md.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+# Scratch, build output and caches. An untracked scripts/hm.local may set HM_TMP for this machine.
+[[ -f scripts/hm.local ]] && source scripts/hm.local
+export HM_TMP="${HM_TMP:-${XDG_CACHE_HOME:-$HOME/.cache}/harbor-media}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HM_TMP/target}"
+export TMPDIR="$HM_TMP/tmp"
+export BUN_INSTALL_CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-$HM_TMP/cache/bun}"
+mkdir -p "$TMPDIR"
+
+usage() { sed -n '/^## Commands/,/^Scratch/p' AGENTS.md; exit 2; }
+
+case "${1:-}" in
+  test)
+    case "${2:-}" in
+      core) cargo test -p hm-core ;;
+      *) usage ;;
+    esac ;;
+  *) usage ;;
+esac

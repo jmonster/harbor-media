@@ -1,0 +1,3 @@
+# Each file that calls a hash API, and what reads the value. Checked by scripts/check-hashes.py.
+crates/hm-core/src/merkle.rs	BEP 52 requires SHA-256 Merkle leaves, piece layers and file roots, and the infohash (SHA-256 of the bencoded info dict); every peer, web seed reader and Polycentric post reads them
+crates/hm-core/src/sign.rs	Ed25519 signatures: Polycentric events and BEP 44 mutable items are verified by their readers
