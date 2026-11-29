@@ -55,14 +55,16 @@ build_ios_module() {
   cp "$IOS_OUT/Generated/hm_ffiFFI.h" "$IOS_OUT/headers/"
   cp "$IOS_OUT/Generated/hm_ffiFFI.modulemap" "$IOS_OUT/headers/module.modulemap"
   xcodebuild -create-xcframework \
-    -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libhm_ffi.a" -headers "$IOS_OUT/headers" \
-    -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libhm_ffi.a" -headers "$IOS_OUT/headers" \
+    -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libhm_ffi.a" \
+    -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libhm_ffi.a" \
     -output "$IOS_OUT/HarborMediaFFI.xcframework" >/dev/null
   local module=../polycentric/apps/harbor/modules/harbor-media/ios
   rm -rf "$module/HarborMediaFFI.xcframework" "$module/Generated"
-  mkdir -p "$module/Generated"
+  mkdir -p "$module/Generated/include"
   cp -R "$IOS_OUT/HarborMediaFFI.xcframework" "$module/"
   cp "$IOS_OUT/Generated/hm_ffi.swift" "$module/Generated/"
+  # The C module the Swift bindings import, on the pod's Swift include path.
+  cp "$IOS_OUT/headers/hm_ffiFFI.h" "$IOS_OUT/headers/module.modulemap" "$module/Generated/include/"
 }
 FIXTURES="$HM_TMP/fixtures"
 
