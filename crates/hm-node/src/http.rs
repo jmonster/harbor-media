@@ -33,7 +33,25 @@ pub struct AppState {
     pub contact: Option<Contact>,
     pub web_seed: bool,
     pub upstream: Option<String>,
-    pub http: reqwest::Client,
+    pub proxy: Proxy,
+}
+
+/// Clients for the upstream: HTTP/1.1, and HTTP/2 without TLS (prior
+/// knowledge) for gRPC, whose trailers pass through untouched.
+pub struct Proxy {
+    http1: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Body>,
+    http2: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Body>,
+}
+
+impl Proxy {
+    pub fn new() -> Self {
+        use hyper_util::client::legacy::Client;
+        use hyper_util::rt::TokioExecutor;
+        Self {
+            http1: Client::builder(TokioExecutor::new()).build_http(),
+            http2: Client::builder(TokioExecutor::new()).http2_only(true).build_http(),
+        }
+    }
 }
 
 type Library = AppState;
@@ -216,27 +234,22 @@ async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path
     r
 }
 
-/// Forwards a request to the upstream origin and streams the answer back.
+/// Forwards a request to the upstream origin and streams the answer back,
+/// trailers included (gRPC over HTTP/2 needs them).
 async fn proxy(lib: Arc<Library>, req: axum::extract::Request) -> Response {
     let upstream = lib.upstream.as_deref().unwrap();
-    let url = format!("{upstream}{}", req.uri().path_and_query().map_or("/", |p| p.as_str()));
-    let mut forward = lib.http.request(req.method().clone(), url);
-    for (name, value) in req.headers() {
-        if name != header::HOST && name != header::CONNECTION && name != header::TRANSFER_ENCODING {
-            forward = forward.header(name, value);
-        }
+    let (mut parts, body) = req.into_parts();
+    let target = format!("{upstream}{}", parts.uri.path_and_query().map_or("/", |p| p.as_str()));
+    let Ok(uri) = target.parse::<axum::http::Uri>() else { return status(StatusCode::BAD_GATEWAY) };
+    parts.uri = uri;
+    for name in [header::HOST, header::CONNECTION, header::TRANSFER_ENCODING] {
+        parts.headers.remove(name);
     }
-    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
-    match forward.body(body).send().await {
-        Ok(answer) => {
-            let mut r = Response::builder().status(answer.status().as_u16());
-            for (name, value) in answer.headers() {
-                if name != header::CONNECTION && name != header::TRANSFER_ENCODING {
-                    r = r.header(name, value);
-                }
-            }
-            r.body(Body::from_stream(answer.bytes_stream())).unwrap_or_else(|_| status(StatusCode::BAD_GATEWAY))
-        }
+    let h2 = parts.version == axum::http::Version::HTTP_2;
+    let request = axum::http::Request::from_parts(parts, body);
+    let answer = if h2 { lib.proxy.http2.request(request).await } else { lib.proxy.http1.request(request).await };
+    match answer {
+        Ok(answer) => answer.map(Body::new),
         Err(_) => status(StatusCode::BAD_GATEWAY),
     }
 }

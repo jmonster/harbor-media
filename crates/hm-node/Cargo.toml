@@ -11,7 +11,9 @@ hm-core = { path = "../hm-core" }
 hm-net = { path = "../hm-net" }
 hm-polycentric = { path = "../hm-polycentric" }
 prost = "0.14"
-reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+reqwest = { version = "0.13", default-features = false }
+hyper = "1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 tokio-postgres = "0.7"
 anyhow = "1"
 axum = "0.8"

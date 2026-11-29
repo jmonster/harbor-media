@@ -204,12 +204,7 @@ port_free() {
 # /media/* to it (as the production reverse proxy does), and Harbor web pointed at the nodes.
 start_d7() {
   local base="$1" harbor="$2"
-  start_postgres
-  start_polycentric a $((base + 1)) "http://127.0.0.1:$((base + 81))"; POLY_PIDS="$!"
-  start_polycentric b $((base + 2)) "http://127.0.0.1:$((base + 82))"; POLY_PIDS="$POLY_PIDS $!"
-  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --upstream "http://127.0.0.1:$((base + 1))" --dht "127.0.0.1:$((base + 95))" --dht-root
-  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2)) --upstream "http://127.0.0.1:$((base + 2))" --dht "127.0.0.1:$((base + 96))" --dht-bootstrap "127.0.0.1:$((base + 95))"
-  install_harbor
+  start_media_servers "$base"
   port_free "$harbor"
   (cd ../polycentric/apps/harbor && APP_VARIANT=dev CI=1 BROWSER=none \
     EXPO_PUBLIC_HARBOR_SEED_SERVERS="http://127.0.0.1:$((base + 81)),http://127.0.0.1:$((base + 82))" \
@@ -217,6 +212,30 @@ start_d7() {
   PIDS+=("$!")
   for _ in $(seq 600); do curl -sf -o /dev/null "http://127.0.0.1:$harbor/" && return 0; sleep 0.5; done
   echo "Harbor web did not start; see $HM_TMP/harbor-web.log" >&2; return 1
+}
+
+# Two Polycentric servers behind pinning nodes that proxy to them, and Harbor's copy of the browser package.
+start_media_servers() {
+  local base="$1"
+  start_postgres
+  start_polycentric a $((base + 1)) "http://127.0.0.1:$((base + 81))"; POLY_PIDS="$!"
+  start_polycentric b $((base + 2)) "http://127.0.0.1:$((base + 82))"; POLY_PIDS="$POLY_PIDS $!"
+  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --upstream "http://127.0.0.1:$((base + 1))" --dht "127.0.0.1:$((base + 95))" --dht-root
+  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2)) --upstream "http://127.0.0.1:$((base + 2))" --dht "127.0.0.1:$((base + 96))" --dht-bootstrap "127.0.0.1:$((base + 95))"
+  install_harbor
+}
+
+# D8: the servers and Metro for Harbor's iOS development build.
+start_d8() {
+  local base="$1"
+  start_media_servers "$base"
+  port_free 8081
+  (cd ../polycentric/apps/harbor && APP_VARIANT=dev CI=1 \
+    EXPO_PUBLIC_HARBOR_SEED_SERVERS="http://127.0.0.1:$((base + 81)),http://127.0.0.1:$((base + 82))" \
+    exec npx expo start --dev-client --port 8081 > "$HM_TMP/harbor-metro.log" 2>&1) &
+  PIDS+=("$!")
+  for _ in $(seq 120); do curl -sf -o /dev/null "http://127.0.0.1:8081/status" && return 0; sleep 0.5; done
+  echo "Metro did not start; see $HM_TMP/harbor-metro.log" >&2; return 1
 }
 
 PIDS=()
@@ -256,6 +275,11 @@ case "${1:-}" in
         echo "    the Polycentric servers (kill $POLY_PIDS) and open http://127.0.0.1:8083/?post=$POST&server=http://127.0.0.1:8001"
         wait ;;
       d6) cargo build --release -p hm-sim; "$BIN/hm-sim" ;;
+      d8)
+        build_polycentric
+        start_d8 18000
+        echo "D8: Metro on http://127.0.0.1:8081 for Harbor's iOS development build; servers' nodes at http://127.0.0.1:18081 and :18082"
+        wait ;;
       d7)
         build_polycentric
         start_d7 8000 8100

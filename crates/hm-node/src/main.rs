@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
         contact,
         web_seed: !args.no_web_seed,
         upstream: args.upstream.as_deref().map(|u| u.trim_end_matches('/').to_owned()),
-        http: reqwest::Client::new(),
+        proxy: http::Proxy::new(),
     });
     let http_listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(http = %http_listener.local_addr()?, tcp = %tcp_addr, rtc = ?listener.as_ref().map(Listener::port), torrents, "hm-node listening");
