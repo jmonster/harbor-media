@@ -370,6 +370,30 @@ impl Picker {
         self.piece_verified(p);
     }
 
+    /// The piece's bytes are gone (evicted from bounded storage): it is wanted
+    /// again, at its current availability. O(buckets above it).
+    pub fn unhave(&mut self, p: u32) {
+        if !self.have.clear(p as usize) {
+            return;
+        }
+        let a = self.avail[p as usize] as usize;
+        while self.starts.len() - 1 <= a {
+            let end = self.active_len();
+            self.starts.push(end);
+        }
+        // Into the top bucket as its last element, then down one bucket at a time.
+        let first_inactive = self.active_len();
+        self.swap(self.pos[p as usize], first_inactive);
+        *self.starts.last_mut().unwrap() += 1;
+        let top = self.starts.len() - 2;
+        for b in (a + 1..=top).rev() {
+            let first = self.starts[b];
+            self.swap(self.pos[p as usize], first);
+            self.starts[b] += 1;
+        }
+        self.critical_dirty = true;
+    }
+
     pub fn set_window(&mut self, id: u64, w: Option<Window>) {
         match w {
             Some(w) => {
@@ -719,6 +743,31 @@ mod tests {
             b.set(i);
         }
         b
+    }
+
+    #[test]
+    fn an_evicted_piece_rejoins_its_availability_bucket() {
+        let n = 12;
+        let mut p = Picker::new(vec![BLOCK as u32; n], Bitfield::new(n), Fetch::Everything, 3);
+        p.peer_bitfield(&bits(n, &[0, 1, 2, 5]));
+        p.peer_bitfield(&bits(n, &[1, 2, 5]));
+        p.peer_bitfield(&bits(n, &[2, 5, 7]));
+        for piece in [5, 2, 0, 11] {
+            p.piece_verified(piece);
+            p.check();
+        }
+        // Availability changes while a piece is held still count when it returns.
+        p.peer_has(5);
+        p.peer_has(11);
+        for piece in [5, 0, 11, 2] {
+            p.unhave(piece);
+            p.check();
+            assert!(!p.have().get(piece as usize));
+        }
+        assert_eq!(p.availability(5), 4);
+        assert_eq!(p.availability(11), 1);
+        p.unhave(3);
+        p.check();
     }
 
     #[test]

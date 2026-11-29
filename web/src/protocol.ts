@@ -27,8 +27,18 @@ export type Broadcast =
       /** Duration of a file, from the post, so deadlines are right before the player knows it. */
       duration?: { path: string; ms: number };
     }
-  /** A window became the owner: pages say again what they watch. */
+  /** A window became the owner: pages say again what they watch, and resend what they asked it to do. */
   | { type: "owner-ready" }
+  /** A page that does not own connections asks the owner to hash and seed files it picked. */
+  | { type: "publish"; id: string; files: File[]; name: string }
+  /** ...and to seed a published torrent to servers' nodes; `torrent` and `files` let a new owner take over. */
+  | { type: "seed"; id: string; infohash: string; origins: string[]; torrent?: Uint8Array; files?: File[] }
+  /** Owner → page, for `publish` and `seed` requests by id. */
+  | { type: "accepted"; id: string }
+  | { type: "progress"; id: string; done: number; total: number }
+  | { type: "published"; id: string; published: { infohash: string; info: Uint8Array; torrent: Uint8Array; files: string[] } }
+  | { type: "seeded"; id: string; origin: string }
+  | { type: "failed"; id: string; message: string }
   | { type: "piece"; infohash: string; piece: number; source: string }
   | { type: "state"; infohash: string; pieceCount: number; sources: (string | null)[]; peers: PeerView[] };
 export type Watch = Extract<Broadcast, { type: "watch" }>;

@@ -100,6 +100,23 @@ pub struct EventBundle {
 pub struct PageParams {
     #[prost(int32, optional, tag = "1")]
     pub limit: Option<i32>,
+    #[prost(string, optional, tag = "2")]
+    pub backward_token: Option<String>,
+    /// The previous page's `end_cursor`: the page after it.
+    #[prost(string, optional, tag = "3")]
+    pub forward_token: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PageInfo {
+    #[prost(string, tag = "1")]
+    pub start_cursor: String,
+    #[prost(string, tag = "2")]
+    pub end_cursor: String,
+    #[prost(bool, tag = "3")]
+    pub has_previous_page: bool,
+    #[prost(bool, tag = "4")]
+    pub has_next_page: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -112,6 +129,8 @@ pub struct GetExploreFeedRequest {
 pub struct GetFeedResponse {
     #[prost(message, repeated, tag = "1")]
     pub event_bundles: Vec<EventBundle>,
+    #[prost(message, optional, tag = "3")]
+    pub page_info: Option<PageInfo>,
 }
 
 #[derive(Clone, PartialEq, Message)]

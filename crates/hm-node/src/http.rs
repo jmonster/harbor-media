@@ -3,11 +3,12 @@
 //! only from verified pieces.
 
 use std::io::SeekFrom;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -63,7 +64,7 @@ pub fn router(library: Arc<Library>, web: Option<PathBuf>) -> Router {
         .route("/media/{*rest}", get(media).head(media).options(preflight))
         .with_state(library.clone());
     if proxied {
-        r = r.fallback(move |req: axum::extract::Request| proxy(library.clone(), req));
+        r = r.fallback(move |ConnectInfo(client): ConnectInfo<SocketAddr>, req: axum::extract::Request| proxy(library.clone(), client, req));
     } else if let Some(dir) = web {
         r = r.fallback(move |method: Method, uri: axum::http::Uri| static_file(dir.clone(), method, uri));
     }
@@ -172,9 +173,14 @@ async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path
         let Some(view) = lib.node.view(&ih) else { return status(StatusCode::NOT_FOUND) };
         let mut meta = (*view.meta).clone();
         meta.url_list = vec![format!("{}/media/{}/", lib.public, hex)];
+        // Until this node knows every piece layer the file lacks them; caches must not keep that copy.
+        let layers_known = meta.trees.iter().flatten().all(|t| t.complete());
         let mut r = Response::new(Body::from(meta.to_torrent()));
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-bittorrent"));
-        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+        r.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(if layers_known { "public, max-age=31536000, immutable" } else { "no-cache" }),
+        );
         cors(r.headers_mut());
         return r;
     }
@@ -236,21 +242,53 @@ async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path
 
 /// Forwards a request to the upstream origin and streams the answer back,
 /// trailers included (gRPC over HTTP/2 needs them).
-async fn proxy(lib: Arc<Library>, req: axum::extract::Request) -> Response {
+async fn proxy(lib: Arc<Library>, client: SocketAddr, req: axum::extract::Request) -> Response {
     let upstream = lib.upstream.as_deref().unwrap();
     let (mut parts, body) = req.into_parts();
     let target = format!("{upstream}{}", parts.uri.path_and_query().map_or("/", |p| p.as_str()));
     let Ok(uri) = target.parse::<axum::http::Uri>() else { return status(StatusCode::BAD_GATEWAY) };
     parts.uri = uri;
-    for name in [header::HOST, header::CONNECTION, header::TRANSFER_ENCODING] {
-        parts.headers.remove(name);
+    strip_hop_by_hop(&mut parts.headers);
+    parts.headers.remove(header::HOST);
+    // The client's address, after any the request already carried from proxies in front.
+    let forwarded = match parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        Some(before) => format!("{before}, {}", client.ip()),
+        None => client.ip().to_string(),
+    };
+    if let Ok(v) = HeaderValue::from_str(&forwarded) {
+        parts.headers.insert("x-forwarded-for", v);
     }
     let h2 = parts.version == axum::http::Version::HTTP_2;
     let request = axum::http::Request::from_parts(parts, body);
     let answer = if h2 { lib.proxy.http2.request(request).await } else { lib.proxy.http1.request(request).await };
     match answer {
-        Ok(answer) => answer.map(Body::new),
+        Ok(answer) => {
+            let (mut parts, body) = answer.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
+            Response::from_parts(parts, Body::new(body))
+        }
         Err(_) => status(StatusCode::BAD_GATEWAY),
+    }
+}
+
+/// Removes the headers that describe one connection (RFC 9110 §7.6.1), and
+/// those the `Connection` header names. `TE: trailers` stays: gRPC needs it.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<String> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(',').map(|n| n.trim().to_ascii_lowercase()))
+        .filter(|n| !n.is_empty())
+        .collect();
+    for name in named {
+        headers.remove(name.as_str());
+    }
+    for name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "proxy-authenticate", "proxy-authorization"] {
+        headers.remove(name);
+    }
+    if headers.get(header::TE).is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"trailers")) {
+        headers.remove(header::TE);
     }
 }
 
@@ -281,6 +319,20 @@ async fn static_file(dir: PathBuf, method: Method, uri: axum::http::Uri) -> Resp
 #[cfg(test)]
 mod tests {
     use super::parse_range;
+
+    #[test]
+    fn hop_by_hop_headers_are_not_forwarded() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        h.insert("connection", HeaderValue::from_static("keep-alive, x-secret"));
+        h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        h.insert("x-secret", HeaderValue::from_static("1"));
+        h.insert("te", HeaderValue::from_static("trailers"));
+        h.insert("content-type", HeaderValue::from_static("application/grpc"));
+        super::strip_hop_by_hop(&mut h);
+        let left: Vec<&str> = h.keys().map(|k| k.as_str()).collect();
+        assert_eq!(left, ["te", "content-type"]);
+    }
 
     #[test]
     fn ranges() {

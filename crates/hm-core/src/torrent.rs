@@ -153,6 +153,8 @@ struct Peer {
     last_send: u64,
     last_unchoked: u64,
     hash_failures: u32,
+    /// Hash requests this peer rejected or left unanswered: later ones go to others first.
+    hash_misses: u32,
 }
 
 struct PieceBuf {
@@ -205,7 +207,8 @@ pub struct Torrent {
     next_http: u64,
     buffers: HashMap<u32, PieceBuf>,
     awaiting_hash: std::collections::BTreeSet<u32>,
-    hash_requests: HashMap<(usize, u64), PeerId>,
+    /// Piece-layer chunks asked for: who was asked, and when.
+    hash_requests: HashMap<(usize, u64), (PeerId, u64)>,
     streams: HashMap<u64, Stream>,
     playheads: HashMap<usize, (u64, u64)>,
     byterates: HashMap<usize, u64>,
@@ -293,6 +296,29 @@ impl Torrent {
     pub fn set_fetch(&mut self, fetch: Fetch) {
         self.picker.set_fetch(fetch);
         self.refresh_all(self.now);
+    }
+
+    /// Pieces replicated in the background while streaming (0 turns it off).
+    pub fn set_replicate(&mut self, pieces: usize) {
+        self.picker.replicate = pieces;
+    }
+
+    /// The piece's stored bytes were dropped (bounded storage): it is fetched
+    /// again when wanted, and requests for it are no longer served.
+    pub fn forget_piece(&mut self, now: u64, piece: u32) {
+        self.now = now;
+        if !self.have_piece(piece) {
+            return;
+        }
+        self.picker.unhave(piece);
+        self.completed = false;
+        for peer in self.peers.iter_mut().flatten() {
+            peer.incoming.retain(|r| r.0 != piece);
+            peer.reads_pending.retain(|r| r.0 != piece);
+        }
+        self.refresh_all(now);
+        self.schedule(now);
+        self.flush();
     }
 
     /// Whether every byte of `[start, end)` in `file` is verified.
@@ -393,6 +419,7 @@ impl Torrent {
             last_send: now,
             last_unchoked: 0,
             hash_failures: 0,
+            hash_misses: 0,
         };
         let hs = Handshake { reserved: wire::reserved(), infohash: self.meta.info.short_infohash(), peer_id: self.config.peer_id };
         peer.out.extend_from_slice(&hs.encode());
@@ -585,7 +612,7 @@ impl Torrent {
             }
             Message::HashRequest(range) => self.on_hash_request(id, range),
             Message::Hashes { range, hashes } => self.on_hashes(id, range, hashes),
-            Message::HashReject(range) => self.on_hash_reject(range),
+            Message::HashReject(range) => self.on_hash_reject(id, range),
         }
         Ok(())
     }
@@ -842,7 +869,7 @@ impl Torrent {
     // --------------------------------------------------------------- hashes
 
     /// Requests the piece-layer chunk holding `piece`'s hash if it is unknown.
-    fn ensure_hash(&mut self, piece: u32, _now: u64) {
+    fn ensure_hash(&mut self, piece: u32, now: u64) {
         let Some((file, offset)) = self.meta.info.piece_location(piece) else { return };
         let local = offset / self.meta.info.piece_len;
         let Some(tree) = self.meta.trees[file].as_ref() else { return };
@@ -869,10 +896,10 @@ impl Torrent {
             .iter()
             .flatten()
             .filter(|p| p.remote.as_ref().is_some_and(Handshake::v2) && (p.seed || p.bits.get(piece as usize)))
-            .min_by_key(|p| p.requests.len())
+            .min_by_key(|p| (p.hash_misses, p.requests.len()))
             .map(|p| p.id);
         if let Some(id) = target {
-            self.hash_requests.insert((file, chunk), id);
+            self.hash_requests.insert((file, chunk), (id, now));
             let peer = self.peer(id).unwrap();
             Message::HashRequest(range).encode(&mut peer.out);
             let key = peer.key;
@@ -898,7 +925,7 @@ impl Torrent {
         self.dirty.push(key);
     }
 
-    fn on_hashes(&mut self, _id: PeerId, r: HashRange, raw: &[u8]) {
+    fn on_hashes(&mut self, id: PeerId, r: HashRange, raw: &[u8]) {
         let Some(file) = self.file_of_root(&r.root) else { return };
         let hashes: Vec<Hash> = raw.chunks(32).map(|c| c.try_into().unwrap()).collect();
         let length = u64::from(r.length);
@@ -907,6 +934,10 @@ impl Torrent {
         }
         let Some(tree) = self.meta.trees[file].as_mut() else { return };
         if tree.apply(r.base, u64::from(r.index), length, r.proof_layers, &hashes).is_err() {
+            if let Some(peer) = self.peer(id) {
+                peer.hash_misses += 1;
+            }
+            self.retry_hashes(self.now);
             return;
         }
         let waiting: Vec<u32> = self.awaiting_hash.iter().copied().collect();
@@ -915,12 +946,44 @@ impl Torrent {
         }
     }
 
-    fn on_hash_reject(&mut self, r: HashRange) {
+    fn on_hash_reject(&mut self, id: PeerId, r: HashRange) {
         if let Some(file) = self.file_of_root(&r.root) {
-            if r.length > 0 {
+            if r.length > 0 && self.hash_requests.get(&(file, u64::from(r.index / r.length))).is_some_and(|(p, _)| *p == id) {
                 self.hash_requests.remove(&(file, u64::from(r.index / r.length)));
+                if let Some(peer) = self.peer(id) {
+                    peer.hash_misses += 1;
+                }
+                self.retry_hashes(self.now);
             }
         }
+    }
+
+    /// Asks again for the hashes of pieces whose data waits on them.
+    fn retry_hashes(&mut self, now: u64) {
+        let waiting: Vec<u32> = self.awaiting_hash.iter().copied().collect();
+        for p in waiting {
+            self.ensure_hash(p, now);
+        }
+    }
+
+    /// Hash requests unanswered past the request timeout go to another peer.
+    fn expire_hash_requests(&mut self, now: u64) {
+        let expired: Vec<((usize, u64), PeerId)> = self
+            .hash_requests
+            .iter()
+            .filter(|(_, (_, at))| now.saturating_sub(*at) > REQUEST_TIMEOUT_MS)
+            .map(|(k, (p, _))| (*k, *p))
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for (key, id) in expired {
+            self.hash_requests.remove(&key);
+            if let Some(peer) = self.peer(id) {
+                peer.hash_misses += 1;
+            }
+        }
+        self.retry_hashes(now);
     }
 
     // ----------------------------------------------------------- extensions
@@ -971,7 +1034,11 @@ impl Torrent {
         } else {
             self.picker.forget_peer(peer.key);
         }
-        self.hash_requests.retain(|_, p| *p != id);
+        let asked = self.hash_requests.len();
+        self.hash_requests.retain(|_, (p, _)| *p != id);
+        if self.hash_requests.len() != asked {
+            self.retry_hashes(self.now);
+        }
         if self.optimistic == Some(id) {
             self.optimistic = None;
         }
@@ -1257,6 +1324,7 @@ impl Torrent {
         for id in idle {
             self.close(id, "idle");
         }
+        self.expire_hash_requests(now);
         // Time makes window pieces due for servers: refill every queue.
         let ready: Vec<PeerId> = self.peers.iter().flatten().filter(|p| p.remote.is_some()).map(|p| p.id).collect();
         for id in ready {

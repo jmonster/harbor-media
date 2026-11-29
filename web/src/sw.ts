@@ -6,7 +6,7 @@
  * an empty destination) go to the network untouched, so a page served by a
  * seeder reaches the web seed at the same path.
  */
-import type { RangeOpen, RangeReply } from "./protocol";
+import type { RangeControl, RangeOpen, RangeReply } from "./protocol";
 
 const worker = self as unknown as ServiceWorkerGlobalScope;
 const MEDIA = /^\/media\/([0-9a-f]{64})\/(.+)$/;
@@ -73,32 +73,83 @@ function parseRange(header: string | null): { start: number; end: number | null 
   return { start: Number(m[1]), end: m[2] === "" ? null : Number(m[2]) + 1 };
 }
 
-async function serve(request: Request, infohash: string, path: string): Promise<Response> {
-  const range = parseRange(request.headers.get("range"));
-  if (!range) return new Response("Unsupported range", { status: 416 });
+/** How often a range in flight checks that its owner window still exists. */
+const OWNER_CHECK_MS = 1000;
+/** Owner windows a range may move through (each closing while it was open). */
+const MAX_HANDOVERS = 3;
+
+class OwnerGone extends Error {}
+
+/** One range request's conversation with an owner window over a MessagePort. */
+type Conversation = { next(): Promise<RangeReply>; post(message: RangeControl): void; end(): void };
+
+/** Opens `[start, end)` of a file in the owner window. A closed window answers
+ * nothing on its port, so the conversation watches that the window exists. */
+async function converse(infohash: string, path: string, start: number, end: number | null): Promise<Conversation> {
   const client = await findOwner();
   const channel = new MessageChannel();
   const port = channel.port1;
   const replies: RangeReply[] = [];
   let wake: (() => void) | undefined;
+  let gone = false;
+  const watch = setInterval(async () => {
+    if (await worker.clients.get(client.id)) return;
+    gone = true;
+    if (owner === client.id) owner = undefined;
+    wake?.();
+  }, OWNER_CHECK_MS);
   port.onmessage = (event) => {
     replies.push(event.data);
     wake?.();
   };
-  const next = async (): Promise<RangeReply> => {
-    while (!replies.length) await new Promise<void>((resolve) => (wake = resolve));
-    wake = undefined;
-    return replies.shift()!;
-  };
-  const open: RangeOpen = { type: "open", infohash, path: decodeURIComponent(path), start: range.start, end: range.end };
+  const open: RangeOpen = { type: "open", infohash, path, start, end };
   client.postMessage({ type: "range", request: open }, [channel.port2]);
-  const head = await next();
-  if (head.type === "error") return new Response(head.message, { status: head.status });
-  if (head.type !== "head") return new Response("Bad owner reply", { status: 502 });
-  const end = Math.min(range.end ?? head.length, head.length);
-  if (range.start >= head.length || range.start >= end) {
-    port.postMessage({ type: "cancel" });
-    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${head.length}` } });
+  return {
+    async next() {
+      while (!replies.length) {
+        if (gone) throw new OwnerGone("The owner window closed");
+        await new Promise<void>((resolve) => (wake = resolve));
+      }
+      wake = undefined;
+      return replies.shift()!;
+    },
+    post: (message) => port.postMessage(message),
+    end: () => clearInterval(watch),
+  };
+}
+
+/** A conversation and its first reply, moving to the next owner while the one asked closes. */
+async function opened(infohash: string, path: string, start: number, end: number | null): Promise<[Conversation, RangeReply]> {
+  for (let attempt = 0; ; attempt++) {
+    const conversation = await converse(infohash, path, start, end);
+    try {
+      return [conversation, await conversation.next()];
+    } catch (error) {
+      conversation.end();
+      if (!(error instanceof OwnerGone) || attempt >= MAX_HANDOVERS) throw error;
+    }
+  }
+}
+
+async function serve(request: Request, infohash: string, path: string): Promise<Response> {
+  const range = parseRange(request.headers.get("range"));
+  if (!range) return new Response("Unsupported range", { status: 416 });
+  const file = decodeURIComponent(path);
+  let [conversation, head] = await opened(infohash, file, range.start, range.end);
+  if (head.type === "error") {
+    conversation.end();
+    return new Response(head.message, { status: head.status });
+  }
+  if (head.type !== "head") {
+    conversation.end();
+    return new Response("Bad owner reply", { status: 502 });
+  }
+  const length = head.length;
+  const end = Math.min(range.end ?? length, length);
+  if (range.start >= length || range.start >= end) {
+    conversation.end();
+    conversation.post({ type: "cancel" });
+    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${length}` } });
   }
   const headers = new Headers({
     "Content-Type": head.mime,
@@ -108,21 +159,45 @@ async function serve(request: Request, infohash: string, path: string): Promise<
     "X-Harbor-Media": "verified",
   });
   const partial = request.headers.has("range");
-  if (partial) headers.set("Content-Range", `bytes ${range.start}-${end - 1}/${head.length}`);
+  if (partial) headers.set("Content-Range", `bytes ${range.start}-${end - 1}/${length}`);
   if (request.method === "HEAD") {
-    port.postMessage({ type: "cancel" });
+    conversation.end();
+    conversation.post({ type: "cancel" });
     return new Response(null, { status: partial ? 206 : 200, headers });
   }
+  let delivered = 0;
+  let handovers = 0;
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
-      port.postMessage({ type: "pull" });
-      const reply = await next();
-      if (reply.type === "chunk") controller.enqueue(new Uint8Array(reply.data));
-      else if (reply.type === "end") controller.close();
-      else controller.error(new Error(reply.type === "error" ? reply.message : "Bad owner reply"));
+      try {
+        for (;;) {
+          try {
+            conversation.post({ type: "pull" });
+            const reply = await conversation.next();
+            if (reply.type === "chunk") {
+              delivered += reply.data.byteLength;
+              controller.enqueue(new Uint8Array(reply.data));
+            } else if (reply.type === "end") {
+              conversation.end();
+              controller.close();
+            } else throw new Error(reply.type === "error" ? reply.message : "Bad owner reply");
+            return;
+          } catch (error) {
+            // The owner closed mid-response: the next owner continues from the byte reached, within this response.
+            conversation.end();
+            if (!(error instanceof OwnerGone) || ++handovers > MAX_HANDOVERS) throw error;
+            const [next, again] = await opened(infohash, file, range.start + delivered, range.end);
+            conversation = next;
+            if (again.type !== "head" || again.length !== length) throw new Error("The next owner answered differently");
+          }
+        }
+      } catch (error) {
+        controller.error(error);
+      }
     },
     cancel() {
-      port.postMessage({ type: "cancel" });
+      conversation.end();
+      conversation.post({ type: "cancel" });
     },
   }, { highWaterMark: 0 });
   return new Response(body, { status: partial ? 206 : 200, headers });

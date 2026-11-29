@@ -43,7 +43,7 @@ function draw() {
 
 channel.onmessage = (event: MessageEvent<Broadcast>) => {
   const msg = event.data;
-  if (msg.type === "owner-ready" || msg.infohash !== infohash) return;
+  if ((msg.type !== "state" && msg.type !== "piece") || msg.infohash !== infohash) return;
   if (msg.type === "state") sources = msg.sources;
   else if (msg.type === "piece") sources[msg.piece] = msg.source;
   draw();

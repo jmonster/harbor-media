@@ -12,17 +12,22 @@ test("Harbor web: a post with a video says Published once the servers hold it, a
   await author.getByPlaceholder("Enter display name").fill(`Media ${Date.now().toString(36)}`);
   await author.getByText("Continue", { exact: true }).click();
   await author.locator('[aria-label="Profile"]').locator("visible=true").first().waitFor({ timeout: 60_000 });
-  await author.locator('[aria-label="New post"]').locator("visible=true").first().click();
-  await author.locator('[data-testid="composeSubmit"]').waitFor();
-  await author.getByPlaceholder("What's on your mind?").fill("A test clip");
-  await author.setInputFiles('[data-testid="composer-attach-video-input"]', clip);
-  await author.locator('[data-testid="composeSubmit"]').click();
-  await author.getByText("Published", { exact: true }).waitFor({ timeout: 60_000 });
+  // The author posts from a second tab: the first owns connections, so the second hashes and seeds through it.
+  const tab = await author.context().newPage();
+  await tab.goto(harbor);
+  await tab.locator('[aria-label="New post"]').locator("visible=true").first().click({ timeout: 60_000 });
+  await tab.locator('[data-testid="composeSubmit"]').waitFor();
+  await tab.getByPlaceholder("What's on your mind?").fill("A test clip");
+  await tab.setInputFiles('[data-testid="composer-attach-video-input"]', clip);
+  await tab.locator('[data-testid="composeSubmit"]').click();
+  await tab.getByText("Published", { exact: true }).waitFor({ timeout: 60_000 });
 
-  // Both servers' nodes hold every piece.
-  const src = await author.locator('[data-testid="post-media"]').locator("visible=true").first().getAttribute("src");
+  // Both servers' nodes hold every piece, and the first tab is the one seeding.
+  const src = await tab.locator('[data-testid="post-media"]').locator("visible=true").first().getAttribute("src");
   const infohash = /\/media\/([0-9a-f]{64})\//.exec(src ?? "")?.[1];
   expect(infohash).toBeTruthy();
+  expect(await tab.evaluate((ih) => (globalThis as any).harborMedia.snapshot(ih), infohash)).toBeUndefined();
+  expect(await author.evaluate((ih) => (globalThis as any).harborMedia.snapshot(ih) != null, infohash)).toBe(true);
   for (const node of nodes) {
     const status = await (await fetch(`${node}/media/${infohash}.json`)).json();
     expect(status.have).toBe(status.pieces);

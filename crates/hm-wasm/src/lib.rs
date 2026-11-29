@@ -178,6 +178,18 @@ impl Swarm {
         Ok(Swarm { t: Torrent::new(meta, have, config) })
     }
 
+    /// Pieces replicated in the background while streaming; 0 when storage is bounded.
+    #[wasm_bindgen(js_name = setReplicate)]
+    pub fn set_replicate(&mut self, pieces: u32) {
+        self.t.set_replicate(pieces as usize);
+    }
+
+    /// The piece's bytes were evicted from bounded storage: fetch it again when wanted.
+    #[wasm_bindgen(js_name = forgetPiece)]
+    pub fn forget_piece(&mut self, now: f64, piece: u32) {
+        self.t.forget_piece(now as u64, piece);
+    }
+
     pub fn infohash(&self) -> String {
         metainfo::hex(&self.t.meta().info.infohash)
     }

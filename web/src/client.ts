@@ -4,13 +4,20 @@
  * worker's probes and range requests when this window owns connections.
  */
 import { type Broadcast, CHANNEL, OWNER_LOCK, type Watch } from "./protocol";
-import { Owner } from "./owner";
+import { Owner, type Published } from "./owner";
 
 export type Started = {
   owner: () => Owner | undefined;
   /** Tells the owner (now, and whichever window owns later) to open a swarm. */
   watch: (watch: Omit<Watch, "type">) => void;
+  /** Hashes files into a torrent and seeds it: in this window if it owns connections, else through the owner. */
+  publish: (files: File[], name: string, onProgress?: (done: number, total: number) => void) => Promise<Published>;
+  /** Seeds a published torrent to each server's node; `onPublished(origin)` once that node holds every piece. */
+  seedTo: (infohash: string, origins: string[], onPublished: (origin: string) => void) => Promise<void>;
 };
+
+type Request = Extract<Broadcast, { type: "publish" } | { type: "seed" }>;
+type Pending = { message: Request; onReply: (reply: Broadcast) => void };
 
 export async function startHarborMedia(urls: { worker: string; storage: string; wasm?: string; hasher?: string }): Promise<Started> {
   let owner: Owner | undefined;
@@ -44,8 +51,21 @@ export async function startHarborMedia(urls: { worker: string; storage: string; 
   await elected;
   const channel = new BroadcastChannel(CHANNEL);
   const watched: Watch[] = [];
+  // Requests to the owner window, resent to whichever window owns next until they finish.
+  const pending = new Map<string, Pending>();
+  // Torrents this window published through the owner: a new owner seeds them from these files.
+  const mine = new Map<string, { torrent: Uint8Array; files: File[] }>();
   channel.onmessage = (event: MessageEvent<Broadcast>) => {
-    if (event.data.type === "owner-ready") for (const w of watched) channel.postMessage(w);
+    const msg = event.data;
+    if (msg.type === "owner-ready") {
+      for (const w of watched) channel.postMessage(w);
+      for (const p of pending.values()) channel.postMessage(p.message);
+    } else if ("id" in msg) pending.get(msg.id)?.onReply(msg);
+  };
+  const ask = (message: Request, onReply: (reply: Broadcast, finish: () => void) => void) => {
+    const finish = () => pending.delete(message.id);
+    pending.set(message.id, { message, onReply: (reply) => onReply(reply, finish) });
+    channel.postMessage(message);
   };
   return {
     owner: () => owner,
@@ -53,6 +73,35 @@ export async function startHarborMedia(urls: { worker: string; storage: string; 
       const msg: Watch = { type: "watch", ...w };
       watched.push(msg);
       channel.postMessage(msg);
+    },
+    publish: (files, name, onProgress) => {
+      if (owner) return owner.publish(files, name, onProgress);
+      return new Promise((resolve, reject) => {
+        ask({ type: "publish", id: crypto.randomUUID(), files, name }, (reply, finish) => {
+          if (reply.type === "progress") onProgress?.(reply.done, reply.total);
+          else if (reply.type === "published") {
+            finish();
+            mine.set(reply.published.infohash, { torrent: reply.published.torrent, files });
+            resolve(reply.published);
+          } else if (reply.type === "failed") {
+            finish();
+            reject(new Error(reply.message));
+          }
+        });
+      });
+    },
+    seedTo: async (infohash, origins, onPublished) => {
+      if (owner) return owner.seedTo(infohash, origins, onPublished);
+      const left = new Set(origins);
+      const message: Request = { type: "seed", id: crypto.randomUUID(), infohash, origins, ...mine.get(infohash) };
+      ask(message, (reply, finish) => {
+        if (reply.type === "seeded" && left.delete(reply.origin)) {
+          // A new owner is asked only for the origins still waiting.
+          message.origins = [...left];
+          onPublished(reply.origin);
+          if (!left.size) finish();
+        } else if (reply.type === "failed") finish();
+      });
     },
   };
 }

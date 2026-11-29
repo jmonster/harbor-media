@@ -47,7 +47,7 @@ export type Published = { infohash: string; info: Uint8Array; torrent: Uint8Arra
 
 /** At most this many peers per swarm. */
 const MAX_PEERS = 30;
-/** At most this many RTCPeerConnections created per page. */
+/** At most this many RTCPeerConnections open at once per page (Chrome refuses more than 500). */
 const MAX_CONNECTIONS = 400;
 const SEND_CHUNK = 64 * 1024;
 const BUFFER_HIGH = 1 << 20;
@@ -55,6 +55,48 @@ const BUFFER_LOW = 256 << 10;
 
 /** Bytes handed to the player per chunk. */
 const CHUNK = 512 * 1024;
+/** Piece bytes held in memory when the browser offers no OPFS (private sessions). */
+const MEMORY_CAP = 256 << 20;
+
+/**
+ * Verified pieces in memory, least recently used first out. Used when OPFS
+ * is unavailable; an evicted piece is forgotten by its swarm and fetched
+ * again if wanted.
+ */
+class MemoryPieces {
+  private pieces = new Map<string, Uint8Array>();
+  private bytes = 0;
+  constructor(private cap: number) {}
+
+  /** Stores a piece; returns the pieces evicted to stay within the cap. */
+  put(infohash: string, piece: number, data: Uint8Array): [string, number][] {
+    const key = `${infohash}:${piece}`;
+    const old = this.pieces.get(key);
+    if (old) this.bytes -= old.byteLength;
+    this.pieces.delete(key);
+    this.pieces.set(key, data);
+    this.bytes += data.byteLength;
+    const evicted: [string, number][] = [];
+    for (const [k, v] of this.pieces) {
+      if (this.bytes <= this.cap || k === key) break;
+      this.pieces.delete(k);
+      this.bytes -= v.byteLength;
+      const at = k.lastIndexOf(":");
+      evicted.push([k.slice(0, at), Number(k.slice(at + 1))]);
+    }
+    return evicted;
+  }
+
+  get(infohash: string, piece: number): Uint8Array | undefined {
+    const key = `${infohash}:${piece}`;
+    const data = this.pieces.get(key);
+    if (data) {
+      this.pieces.delete(key);
+      this.pieces.set(key, data);
+    }
+    return data;
+  }
+}
 const now = () => Math.floor(performance.now());
 
 function randomPeerId(): Uint8Array {
@@ -104,9 +146,12 @@ export class Owner {
   private sessions = new Map<string, Promise<DirectSession>>();
   /** RTCPeerConnections this page created. */
   connectionsCreated = 0;
+  /** RTCPeerConnections this page holds open now; the budget applies to these. */
+  private connectionsOpen = 0;
   /** Sessions with other browsers, by their peer id (hex). */
   private browsers = new Map<string, BrowserLink>();
-  private offers = new Map<number, BrowserLink>();
+  /** Offers sent and not yet answered: the session, and the node token of the browser offered to. */
+  private offers = new Map<number, { link: BrowserLink; token: number }>();
   private nextOffer = 1;
   /** Nodes this page reached: they answer STUN, so browsers need no third-party STUN server. */
   private stunNodes = new Map<string, Contact>();
@@ -115,6 +160,8 @@ export class Owner {
   private peerId = randomPeerId();
   /** What this window served the player: each range's start, and the bytes delivered. */
   readonly served = { ranges: [] as { path: string; start: number }[], bytes: 0 };
+  /** Set when the browser offers no OPFS: pieces live in memory, bounded. */
+  private memory?: MemoryPieces;
 
   private constructor(storageUrl: string) {
     this.storage = new Worker(storageUrl);
@@ -146,6 +193,11 @@ export class Owner {
     await init(urls.wasm ? { module_or_path: urls.wasm } : undefined);
     const owner = new Owner(urls.storage);
     owner.urls = urls;
+    const probe = await owner.ask({ op: "probe", id: owner.nextStorage++ });
+    if ("error" in probe) {
+      console.warn("OPFS is unavailable; pieces are kept in memory", probe.error);
+      owner.memory = new MemoryPieces(MEMORY_CAP);
+    }
     return owner;
   }
 
@@ -168,12 +220,26 @@ export class Owner {
       worker.postMessage({ wasm: new URL(this.urls.wasm!, location.href).href, pieceLength, files } satisfies HashRequest);
     }).finally(() => worker.terminate());
     const made = makeTorrent(name, pieceLength, entries) as Published;
+    this.adopt(made.torrent, files);
+    return made;
+  }
+
+  /**
+   * Seeds a torrent this browser published from its picked files: after
+   * hashing, or in a new owner window when the one seeding it closed.
+   */
+  adopt(torrent: Uint8Array, files: File[]): string {
     const seed = crypto.getRandomValues(new Uint32Array(1))[0];
     // An empty bitfield means every piece.
-    const swarm = new Swarm(made.torrent, false, new Uint8Array(0), true, seed, this.peerId);
+    const swarm = new Swarm(torrent, false, new Uint8Array(0), true, seed, this.peerId);
+    const infohash = swarm.infohash();
+    if (this.swarms.has(infohash)) {
+      swarm.free();
+      return infohash;
+    }
     const leaf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
     const ctx: Ctx = {
-      infohash: made.infohash,
+      infohash,
       swarm,
       files: swarm.files() as FileInfo[],
       pieceLength: swarm.pieceLength(),
@@ -189,9 +255,9 @@ export class Owner {
       published: new Set(),
       sourceFiles: (swarm.files() as FileInfo[]).map((f) => files.find((file) => file.name === leaf(f.path))!),
     };
-    this.swarms.set(made.infohash, Promise.resolve(ctx));
-    this.open_.set(made.infohash, ctx);
-    return made;
+    this.swarms.set(infohash, Promise.resolve(ctx));
+    this.open_.set(infohash, ctx);
+    return infohash;
   }
 
   /**
@@ -224,15 +290,47 @@ export class Owner {
   }
 
   private async read(infohash: string, file: number, offset: number, length: number): Promise<ArrayBuffer> {
-    const source = this.open_.get(infohash)?.sourceFiles?.[file];
+    const ctx = this.open_.get(infohash);
+    const source = ctx?.sourceFiles?.[file];
     if (source) return source.slice(offset, offset + length).arrayBuffer();
+    if (this.memory && ctx) return this.readMemory(ctx, file, offset, length);
     const reply = await this.ask({ op: "read", id: this.nextStorage++, infohash, file, offset, length });
     if ("error" in reply) throw new Error(reply.error);
     return (reply as { data: ArrayBuffer }).data;
   }
 
+  /** Assembles `[offset, offset + length)` of `file` from pieces held in memory. */
+  private readMemory(ctx: Ctx, file: number, offset: number, length: number): ArrayBuffer {
+    const out = new Uint8Array(length);
+    const first = ctx.files[file].firstPiece;
+    for (let at = 0; at < length; ) {
+      const pos = offset + at;
+      const local = Math.floor(pos / ctx.pieceLength);
+      const piece = this.memory!.get(ctx.infohash, first + local);
+      if (!piece) throw new Error(`piece ${first + local} is no longer held`);
+      const from = pos - local * ctx.pieceLength;
+      const n = Math.min(piece.byteLength - from, length - at);
+      out.set(piece.subarray(from, from + n), at);
+      at += n;
+    }
+    return out.buffer;
+  }
+
   private onBroadcast(msg: Broadcast) {
-    if (msg.type === "watch") {
+    if (msg.type === "publish") {
+      const reply = (m: Broadcast) => this.channel.postMessage(m);
+      reply({ type: "accepted", id: msg.id });
+      this.publish(msg.files, msg.name, (done, total) => reply({ type: "progress", id: msg.id, done, total })).then(
+        (published) => reply({ type: "published", id: msg.id, published }),
+        (error) => reply({ type: "failed", id: msg.id, message: String((error as Error)?.message ?? error) }),
+      );
+    } else if (msg.type === "seed") {
+      this.channel.postMessage({ type: "accepted", id: msg.id } satisfies Broadcast);
+      if (msg.torrent && msg.files) this.adopt(msg.torrent, msg.files);
+      this.seedTo(msg.infohash, msg.origins, (origin) => this.channel.postMessage({ type: "seeded", id: msg.id, origin } satisfies Broadcast)).catch(
+        (error) => this.channel.postMessage({ type: "failed", id: msg.id, message: String((error as Error)?.message ?? error) } satisfies Broadcast),
+      );
+    } else if (msg.type === "watch") {
       this.origins.set(msg.infohash, msg.origin);
       const known = this.swarms.has(msg.infohash);
       if (msg.nodes) this.nodeOrigins.set(msg.infohash, msg.nodes);
@@ -272,7 +370,9 @@ export class Owner {
   }
 
   private async open(infohash: string): Promise<Ctx> {
-    const stored = (await this.ask({ op: "load", id: this.nextStorage++, infohash })) as { bits: ArrayBuffer | null; torrent: ArrayBuffer | null };
+    const stored = this.memory
+      ? { bits: null, torrent: null }
+      : ((await this.ask({ op: "load", id: this.nextStorage++, infohash })) as { bits: ArrayBuffer | null; torrent: ArrayBuffer | null });
     const origin = this.origins.get(infohash) ?? location.origin;
     let torrent = stored.torrent ? new Uint8Array(stored.torrent) : undefined;
     let urls: string[] = [];
@@ -294,6 +394,8 @@ export class Owner {
       : new Swarm(info!, true, stored.bits ? new Uint8Array(stored.bits) : undefined, true, seed, this.peerId);
     if (!urls.length && info) urls = [`${origin}/media/${infohash}/`];
     if (swarm.infohash() !== infohash) throw new Error("Stored torrent has another infohash");
+    // Bounded memory holds what playback needs, not a background copy of the whole torrent.
+    if (this.memory) swarm.setReplicate(0);
     const ctx: Ctx = {
       infohash,
       swarm,
@@ -334,11 +436,16 @@ export class Owner {
   private session(contact: Contact, label: string): Promise<DirectSession> {
     let pending = this.sessions.get(contact.key);
     if (!pending) {
-      if (this.connectionsCreated >= MAX_CONNECTIONS) return Promise.reject(new Error("Connection budget spent"));
+      if (this.connectionsOpen >= MAX_CONNECTIONS) return Promise.reject(new Error("Connection budget spent"));
       this.connectionsCreated++;
+      this.connectionsOpen++;
       pending = DirectSession.connect(contact, label);
       this.sessions.set(contact.key, pending);
-      pending.then((s) => s.lost.then(() => this.sessions.delete(contact.key)), () => this.sessions.delete(contact.key));
+      const gone = () => {
+        this.sessions.delete(contact.key);
+        this.connectionsOpen--;
+      };
+      pending.then((s) => s.lost.then(gone), gone);
     }
     return pending;
   }
@@ -417,9 +524,11 @@ export class Owner {
     } else if (kind === "offer") {
       this.answerBrowser(ctx, nodePeer, hex(msg.peer as Uint8Array), msg.from as number, msg.id as number, text(msg.sdp));
     } else if (kind === "answer") {
-      const link = this.offers.get(msg.id as number);
+      // Only the browser the offer went to may answer it.
+      const offer = this.offers.get(msg.id as number);
+      if (!offer || offer.token !== msg.from) return;
       this.offers.delete(msg.id as number);
-      link?.pc.setRemoteDescription({ type: "answer", sdp: text(msg.sdp) }).catch((e) => console.debug("answer", e));
+      offer.link.pc.setRemoteDescription({ type: "answer", sdp: text(msg.sdp) }).catch((e) => console.debug("answer", e));
     }
   }
 
@@ -458,8 +567,7 @@ export class Owner {
       channel.addEventListener("open", () => this.wireBrowser(ctx, channel, peer), { once: true });
       return;
     }
-    if (existing || this.connectionsCreated >= MAX_CONNECTIONS) return;
-    this.connectionsCreated++;
+    if (existing || this.connectionsOpen >= MAX_CONNECTIONS) return;
     const link = this.trackBrowser(new RTCPeerConnection({ iceServers: this.iceServers }), peer);
     const pc = link.pc;
     const channel = pc.createDataChannel(label);
@@ -467,15 +575,14 @@ export class Owner {
     ctx.browserPeers.add(peer);
     channel.addEventListener("open", () => this.wireBrowser(ctx, channel, peer), { once: true });
     const id = this.nextOffer++;
-    this.offers.set(id, link);
+    this.offers.set(id, { link, token });
     await pc.setLocalDescription(await pc.createOffer());
     await gathered(pc);
     this.signal(ctx, nodePeer, { t: "offer", to: token, id, sdp: pc.localDescription!.sdp });
   }
 
   private async answerBrowser(ctx: Ctx, nodePeer: number, peer: string, from: number, id: number, sdp: string) {
-    if (this.browsers.has(peer) || this.connectionsCreated >= MAX_CONNECTIONS) return;
-    this.connectionsCreated++;
+    if (this.browsers.has(peer) || this.connectionsOpen >= MAX_CONNECTIONS) return;
     const { pc } = this.trackBrowser(new RTCPeerConnection({ iceServers: this.iceServers }), peer);
     await pc.setRemoteDescription({ type: "offer", sdp });
     await pc.setLocalDescription(await pc.createAnswer());
@@ -485,6 +592,8 @@ export class Owner {
 
   /** Routes the channels another browser opens to the swarm each one names. */
   private trackBrowser(pc: RTCPeerConnection, peer: string): BrowserLink {
+    this.connectionsCreated++;
+    this.connectionsOpen++;
     let resolveEnded!: () => void;
     const link: BrowserLink = { pc, peer, ended: new Promise<void>((r) => (resolveEnded = r)), end: () => undefined };
     this.browsers.set(link.peer, link);
@@ -500,6 +609,8 @@ export class Owner {
     const end = () => {
       if (this.browsers.get(link.peer) !== link) return;
       this.browsers.delete(link.peer);
+      this.connectionsOpen--;
+      for (const [id, offer] of this.offers) if (offer.link === link) this.offers.delete(id);
       link.pc.close();
       resolveEnded();
       for (const ctx of this.open_.values()) ctx.browserPeers.delete(link.peer);
@@ -570,10 +681,20 @@ export class Owner {
       }
       case "piece": {
         const data = ev.data as Uint8Array;
-        this.storage.postMessage(
-          { op: "write", infohash: ctx.infohash, file: ev.file, offset: ev.offset, data: data.buffer as ArrayBuffer } satisfies StorageRequest,
-          [data.buffer],
-        );
+        if (this.memory) {
+          for (const [infohash, piece] of this.memory.put(ctx.infohash, ev.piece, data)) {
+            const owner = this.open_.get(infohash);
+            if (!owner) continue;
+            owner.swarm.forgetPiece(now(), piece);
+            owner.sources[piece] = null;
+            if (owner !== ctx) this.pump(owner);
+          }
+        } else {
+          this.storage.postMessage(
+            { op: "write", infohash: ctx.infohash, file: ev.file, offset: ev.offset, data: data.buffer as ArrayBuffer } satisfies StorageRequest,
+            [data.buffer],
+          );
+        }
         const source = this.label(ctx, ev.source);
         ctx.sources[ev.piece] = source;
         for (const resolve of ctx.waiters.get(ev.piece) ?? []) resolve();
@@ -612,7 +733,7 @@ export class Owner {
   }
 
   private scheduleSave(ctx: Ctx) {
-    if (ctx.saveTimer) return;
+    if (ctx.saveTimer || this.memory) return;
     ctx.saveTimer = setTimeout(() => {
       ctx.saveTimer = undefined;
       const bits = ctx.swarm.bitfield();
@@ -723,6 +844,8 @@ export class Owner {
       sources: ctx.sources.slice(),
       served: { ranges: this.served.ranges.slice(), bytes: this.served.bytes },
       connections: this.connectionsCreated,
+      connectionsOpen: this.connectionsOpen,
+      storage: this.memory ? "memory" : "opfs",
       authorList: ctx.authorList,
       authorListError: ctx.authorListError,
     };

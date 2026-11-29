@@ -178,8 +178,8 @@ start_d4() {
   start_postgres
   start_polycentric a $((base + 1)); POLY_PIDS="$!"
   start_polycentric b $((base + 2)); POLY_PIDS="$POLY_PIDS $!"
-  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --web "$WEB_OUT" --dht "127.0.0.1:$((base + 95))" --dht-root
-  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2)) --dht "127.0.0.1:$((base + 96))" --dht-bootstrap "127.0.0.1:$((base + 95))"
+  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --web "$WEB_OUT" --dht "127.0.0.1:$((base + 95))" --dht-root --recheck-secs 2
+  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2)) --dht "127.0.0.1:$((base + 96))" --dht-bootstrap "127.0.0.1:$((base + 95))" --recheck-secs 2
   local dir="$HM_TMP/nodes/C"; rm -rf "$dir"; mkdir -p "$dir"
   "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$((base + 83))" --tcp "127.0.0.1:$((base + 97))" --rtc "127.0.0.1:$((base + 98))" \
     --web "$WEB_OUT" --dht "127.0.0.1:$((base + 99))" --dht-bootstrap "127.0.0.1:$((base + 95))" > "$dir/node.log" 2>&1 &
@@ -256,6 +256,29 @@ case "${1:-}" in
       *) usage ;;
     esac ;;
   build) build_native; build_web ;;
+  safari)
+    # The checks in the Safari app through safaridriver (Develop → Allow remote automation must be on).
+    build_native; build_web
+    sf() { (cd web && node tests/safari.mjs "$@"); }
+    case "${2:-}" in
+      d1) start_d1 18080; HM_BASE="$BASE" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" sf d1 ;;
+      d2)
+        start_node A 18080 16881 16882 --web "$WEB_OUT"
+        start_node B 18090 16891 16892 --no-web-seed
+        HM_BASE="http://127.0.0.1:18080" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" HM_NODE_B="http://127.0.0.1:18090" \
+          HM_NODE_B_KEY="$NODE_B_KEY" HM_WEBSEED_PID="$NODE_A_PID" sf d2 ;;
+      d4)
+        build_polycentric; start_d4 18000
+        HM_BASE="http://127.0.0.1:18081" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_INFOHASH="$INFOHASH" sf d4 ;;
+      d5)
+        build_polycentric; start_d4 18000
+        HM_BASE="http://127.0.0.1:18083" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_MEDIA="http://127.0.0.1:18081" \
+          HM_INFOHASH="$INFOHASH" HM_POLYCENTRIC_PIDS="$POLY_PIDS" sf d5 ;;
+      d7)
+        build_polycentric; start_d7 18000 18100
+        HM_HARBOR="http://127.0.0.1:18100" HM_CLIP="$(fixture_video)" sf d7 ;;
+      *) usage ;;
+    esac ;;
   ios-module) build_ios_module ;;
   demo)
     build_native; build_web
@@ -322,7 +345,20 @@ case "${1:-}" in
           [[ "$row" == "$INFOHASH|$POST|$(stat -f %z "$(fixture_video)")|t" ]] || { echo "index $db: $row" >&2; exit 1; }
           echo "index $db: $row"
         done
-        HM_BASE="http://127.0.0.1:18081" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_INFOHASH="$INFOHASH" playwright tests/d4.spec.ts "${@:3}" ;;
+        HM_BASE="http://127.0.0.1:18081" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_INFOHASH="$INFOHASH" playwright tests/d4.spec.ts --grep "post alone" "${@:3}"
+        # The author deletes the post on server A only: node A unpins it, node B keeps serving it.
+        "$POLY_BIN/polycentric-identity" --dir "$HM_TMP/publisher/identity" delete "${POST#*/}" >/dev/null
+        "$POLY_BIN/polycentric-identity" --dir "$HM_TMP/publisher/identity" publish http://127.0.0.1:18001 >/dev/null
+        for _ in $(seq 100); do
+          [[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081/media/$INFOHASH.json")" == 404 ]] && break; sleep 0.1
+        done
+        [[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081/media/$INFOHASH.json")" == 404 ]] || { echo "node A still pins the deleted post" >&2; exit 1; }
+        [[ ! -e "$HM_TMP/nodes/A/store/$INFOHASH" ]] || { echo "node A kept the deleted post's files" >&2; exit 1; }
+        [[ -z "$("$PG_BIN/psql" -h 127.0.0.1 -p $PG_PORT -U postgres -d harbor_media_a -Atc "select 1 from media")" ]] || { echo "node A's index kept the deleted post" >&2; exit 1; }
+        [[ "$(curl -sf "http://127.0.0.1:18082/media/$INFOHASH.json")" == '{"pieces":540,"have":540}' ]] || { echo "node B lost the post" >&2; exit 1; }
+        echo "deleted on server A: node A unpinned it, node B still holds it"
+        HM_BASE="http://127.0.0.1:18083" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18002" HM_ORIGIN="http://127.0.0.1:18082" HM_INFOHASH="$INFOHASH" \
+          playwright tests/d4.spec.ts --grep "deleted on one server" "${@:3}" ;;
       d6)
         cargo build --release -p hm-sim
         result="$("$BIN/hm-sim" | tee /dev/stderr | sed -n 's/^RESULT //p')"

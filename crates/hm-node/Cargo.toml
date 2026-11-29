@@ -16,6 +16,7 @@ hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 tokio-postgres = "0.7"
 anyhow = "1"
+libc = "0.2"
 axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

@@ -10,6 +10,11 @@ use crate::merkle::{self, FileTree, Hash, BLOCK};
 pub const MAX_INFO_BYTES: usize = 1 << 20;
 /// Largest torrent accepted.
 pub const MAX_FILES: usize = 10_000;
+/// Most pieces accepted. Every peer keeps state per piece (two Merkle nodes,
+/// picker entries, a bit per remote peer), so a hostile post claiming a vast
+/// torrent must not make viewers allocate for it. 2^20 pieces is 256 GiB at
+/// 256 KiB pieces, and its bitfield (128 KiB) fits one wire message.
+pub const MAX_PIECES: u64 = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -102,7 +107,10 @@ impl Info {
             .map(|(components, len, root)| {
                 let pieces = len.div_ceil(piece_len);
                 let first_piece = next_piece;
-                next_piece += pieces;
+                next_piece = next_piece.saturating_add(pieces);
+                if next_piece > MAX_PIECES {
+                    return Err(Error::Invalid("too many pieces"));
+                }
                 let path = if single { components } else { std::iter::once(name.clone()).chain(components).collect() };
                 Ok(FileEntry {
                     path,
@@ -113,7 +121,6 @@ impl Info {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        u32::try_from(next_piece).map_err(|_| Error::Invalid("too many pieces"))?;
         Ok(Self { name, piece_len, files, infohash: merkle::infohash(dict.raw), raw: dict.raw.to_vec() })
     }
 
@@ -446,6 +453,16 @@ mod tests {
         assert!(Info::parse(b"d4:name1:a12:piece lengthi16384e6:pieces0:e").is_err());
         let bad = b"d9:file treed2:..d0:d6:lengthi1e11:pieces root32:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeee12:meta versioni2e4:name1:a12:piece lengthi16384ee";
         assert!(Info::parse(bad).is_err());
+    }
+
+    #[test]
+    fn refuses_torrents_with_more_pieces_than_peers_should_track() {
+        let info = |len: u64| {
+            format!("d9:file treed1:ad0:d6:lengthi{len}e11:pieces root32:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeee12:meta versioni2e4:name1:a12:piece lengthi16384ee")
+        };
+        assert!(Info::parse(info(MAX_PIECES * 16384).as_bytes()).is_ok());
+        assert_eq!(Info::parse(info(MAX_PIECES * 16384 + 1).as_bytes()), Err(Error::Invalid("too many pieces")));
+        assert!(Info::parse(info(i64::MAX as u64).as_bytes()).is_err());
     }
 
     #[test]

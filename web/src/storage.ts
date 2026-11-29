@@ -10,7 +10,8 @@ export type StorageRequest =
   | { op: "read"; id: number; infohash: string; file: number; offset: number; length: number }
   | { op: "saveHave"; infohash: string; bits: ArrayBuffer; torrent?: ArrayBuffer }
   | { op: "load"; id: number; infohash: string }
-  | { op: "drop"; id: number; infohash: string };
+  | { op: "drop"; id: number; infohash: string }
+  | { op: "probe"; id: number };
 export type StorageReply =
   | { id: number; data: ArrayBuffer }
   | { id: number; bits: ArrayBuffer | null; torrent: ArrayBuffer | null }
@@ -78,6 +79,18 @@ async function handleMessage(msg: StorageRequest) {
       const bits = await readWhole(msg.infohash, "have");
       const torrent = await readWhole(msg.infohash, "torrent");
       postMessage({ id: msg.id, bits, torrent } satisfies StorageReply);
+      return;
+    }
+    case "probe": {
+      // OPFS with synchronous access handles, or an error (private sessions in WebKit and Firefox have none).
+      root ??= navigator.storage.getDirectory();
+      const probe = await (await root).getDirectoryHandle(".probe", { create: true });
+      const file = await probe.getFileHandle("probe", { create: true });
+      const h = (await (file as any).createSyncAccessHandle()) as Handle;
+      h.write(new Uint8Array(1), { at: 0 });
+      h.close();
+      await (await root).removeEntry(".probe", { recursive: true });
+      postMessage({ id: msg.id, data: new ArrayBuffer(0) } satisfies StorageReply);
       return;
     }
     case "drop": {

@@ -245,3 +245,33 @@ fn losing_the_web_seed_and_a_peer_mid_stream_leaves_the_other_peer_serving() {
     }
     assert!(viewer.t.have_range(0, 3_000_000, 3_100_000));
 }
+
+#[test]
+fn a_peer_that_never_answers_hash_requests_does_not_stall_verification() {
+    use hm_core::wire::{Handshake, Message};
+    let a = content(3_000_000, 8);
+    let meta = torrent_of(&[("v.mp4", &a)], 64 * 1024);
+    let mut leecher = Node::new(Metainfo::from_info(meta.info.clone()), None, Fetch::Everything, 2);
+    // A peer claiming every piece that ignores everything it is sent, hash requests included.
+    let silent = leecher.t.add_peer(0);
+    let mut reserved = [0u8; 8];
+    reserved[7] |= 0x10;
+    let mut hello = Handshake { reserved, infohash: meta.info.short_infohash(), peer_id: [b's'; 20] }.encode().to_vec();
+    Message::Bitfield(&Bitfield::full(meta.info.total_pieces() as usize).to_wire()).encode(&mut hello);
+    leecher.t.peer_data(0, silent, &hello);
+    while leecher.t.poll().is_some() {}
+    let mut seeder = Node::new(meta, Some(vec![a.clone()]), Fetch::Everything, 1);
+    let ps = seeder.t.add_peer(0);
+    let pl = leecher.t.add_peer(0);
+    let links = [(0, ps, 1, pl)];
+    let mut now = 0;
+    while !leecher.t.complete() && now < 60_000 {
+        pump(&mut [&mut seeder, &mut leecher], &links, None, now);
+        now += 1000;
+        seeder.t.tick(now);
+        leecher.t.tick(now);
+    }
+    assert!(leecher.t.complete(), "the hashes came from the seeder once the silent peer's request timed out");
+    assert!(now > 15_000, "the first hash request went to the silent peer (it had the shortest queue) and waited out its timeout");
+    assert_eq!(leecher.files[0], a);
+}

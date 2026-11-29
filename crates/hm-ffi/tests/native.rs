@@ -46,7 +46,7 @@ fn publish_until_published_then_play_ranges_over_loopback() {
         store.create(&meta).unwrap();
         let n = meta.info.total_pieces() as usize;
         server.add(meta, Bitfield::new(n), Fetch::Everything).await;
-        let tcp = hm_net::tcp::listen(server.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let tcp = hm_net::tcp::listen(server.clone(), "127.0.0.1:0".parse().unwrap(), Default::default()).await.unwrap();
         let ih = published.infohash.clone();
         let s = server.clone();
         let app = axum::Router::new()

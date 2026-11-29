@@ -60,6 +60,14 @@ pub struct Args {
     /// Bytes of media pinned per identity.
     #[arg(long, default_value_t = 50 << 30)]
     quota: u64,
+    /// Bytes of media pinned in all (default: what the store's filesystem has
+    /// free, plus what pinned media already occupies, less 1 GiB).
+    #[arg(long)]
+    capacity: Option<u64>,
+    /// Seconds between checks that pinned posts are still on the server;
+    /// media of deleted or removed posts is unpinned.
+    #[arg(long, default_value_t = 600)]
+    recheck_secs: u64,
     /// Join the mainline DHT on this UDP address.
     #[arg(long)]
     dht: Option<std::net::SocketAddrV4>,
@@ -100,11 +108,12 @@ async fn main() -> Result<()> {
     };
     if let Some(polycentric) = &args.polycentric {
         let db = db.clone().ok_or_else(|| anyhow::anyhow!("--polycentric needs --database"))?;
-        pin::Pinner { node: node.clone(), polycentric: polycentric.trim_end_matches('/').to_owned(), quota: args.quota, db, http: reqwest::Client::new() }.spawn();
+        pin::Pinner { node: node.clone(), polycentric: polycentric.trim_end_matches('/').to_owned(), quota: args.quota, capacity: args.capacity, recheck: std::time::Duration::from_secs(args.recheck_secs.max(1)), db, http: reqwest::Client::new() }.spawn();
     }
-    let tcp_addr = tcp::listen(node.clone(), args.tcp).await?;
+    let limits = tcp::Limits::default();
+    let tcp_addr = tcp::listen(node.clone(), args.tcp, limits.clone()).await?;
     if args.utp {
-        hm_net::utp::Utp::listen(node.clone(), tcp_addr).await?;
+        hm_net::utp::Utp::listen(node.clone(), tcp_addr, limits).await?;
     }
     if let Some(bind) = args.dht {
         let bootstrap: Option<&[String]> = if args.dht_root { Some(&[]) } else if args.dht_bootstrap.is_empty() { None } else { Some(&args.dht_bootstrap) };
@@ -146,6 +155,6 @@ async fn main() -> Result<()> {
     });
     let http_listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(http = %http_listener.local_addr()?, tcp = %tcp_addr, rtc = ?listener.as_ref().map(Listener::port), torrents, "hm-node listening");
-    axum::serve(http_listener, http::router(state, args.web)).await?;
+    axum::serve(http_listener, http::router(state, args.web).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }

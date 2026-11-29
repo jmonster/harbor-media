@@ -20,18 +20,13 @@ const ready = init({ module_or_path: `${base}hm_wasm_bg.wasm` }).then(() =>
 
 const api = {
   ready: ready.then(() => true),
-  /** Hashes files into a torrent and seeds them from this tab. */
+  /** Hashes files into a torrent and seeds them (through the tab that owns connections when it is another). */
   async publish(files: File[], name: string, onProgress?: (done: number, total: number) => void): Promise<Published> {
-    const started = await ready;
-    const owner = started.owner();
-    if (!owner) throw new Error("Publish from the tab that owns connections");
-    return owner.publish(files, name, onProgress);
+    return (await ready).publish(files, name, onProgress);
   },
   /** Seeds to each server's node; `onPublished(origin)` once that node holds every piece. */
   async seedTo(infohash: string, origins: string[], onPublished: (origin: string) => void) {
-    const owner = (await ready).owner();
-    if (!owner) throw new Error("Seed from the tab that owns connections");
-    await owner.seedTo(infohash, origins, onPublished);
+    await (await ready).seedTo(infohash, origins, onPublished);
   },
   /** Opens a post's swarm; the player then plays `mediaUrl(infohash, path)`. */
   async watch(watch: { infohash: string; origin: string; info?: Uint8Array; authorKey?: string; duration?: { path: string; ms: number } }) {

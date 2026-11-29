@@ -41,17 +41,22 @@ pub fn channel_handler(node: Node) -> ChannelHandler {
 }
 
 fn serve(node: Node, channel: Arc<RTCDataChannel>, infohash: hm_core::merkle::Hash, label: String) {
-    let (id, mut writer) = node.connect(infohash, label);
-    let data_node = node.clone();
+    let (reader, mut writer) = node.connect(infohash, label);
+    let reader = Arc::new(reader);
+    let data_reader = reader.clone();
+    let data_channel = channel.clone();
+    // The channel awaits each handler before reading the next message, so waiting here paces the remote.
     channel.on_message(Box::new(move |message: DataChannelMessage| {
-        if !message.is_string {
-            data_node.data(id, message.data);
-        }
-        Box::pin(async {})
+        let (reader, channel) = (data_reader.clone(), data_channel.clone());
+        Box::pin(async move {
+            if !message.is_string && !reader.push(message.data).await {
+                let _ = channel.close().await;
+            }
+        })
     }));
-    let close_node = node.clone();
+    let close_reader = reader.clone();
     channel.on_close(Box::new(move || {
-        close_node.closed(id);
+        close_reader.closed();
         Box::pin(async {})
     }));
     let low = Arc::new(Notify::new());
@@ -67,13 +72,28 @@ fn serve(node: Node, channel: Arc<RTCDataChannel>, infohash: hm_core::merkle::Ha
             .await;
     });
     tokio::spawn(async move {
-        while let Some(out) = writer.rx.recv().await {
+        let abort = writer.abort_signal();
+        loop {
+            let out = tokio::select! {
+                out = writer.rx.recv() => out,
+                _ = abort.aborted() => None,
+            };
+            let Some(out) = out else { break };
             match out {
                 Out::Data(bytes) => {
                     let mut ok = true;
                     for chunk in bytes.chunks(MAX_MESSAGE) {
                         while channel.buffered_amount().await > BUFFER_HIGH {
-                            low.notified().await;
+                            tokio::select! {
+                                _ = low.notified() => {}
+                                _ = abort.aborted() => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
                         }
                         if channel.send(&Bytes::copy_from_slice(chunk)).await.is_err() {
                             ok = false;
@@ -89,6 +109,6 @@ fn serve(node: Node, channel: Arc<RTCDataChannel>, infohash: hm_core::merkle::Ha
             }
         }
         let _ = channel.close().await;
-        node.closed(id);
+        reader.closed();
     });
 }

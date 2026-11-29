@@ -3,7 +3,7 @@
 //! one-second clock.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -21,6 +21,14 @@ use crate::store::Store;
 /// Bytes queued to a connection before its peer stops being served.
 const HIGH_WATER: usize = 1 << 20;
 const LOW_WATER: usize = 256 << 10;
+/// Bytes queued to a connection that does not read (hash replies, haves and
+/// protocol messages keep coming while uploads pause) before it is closed.
+const MAX_QUEUED: usize = 16 << 20;
+/// Bytes received from a connection and not yet processed before its reader
+/// waits: the node task, not the network, sets the pace.
+const INBOUND_HIGH: usize = 1 << 20;
+/// Connections per torrent.
+pub const MAX_PEERS_PER_TORRENT: usize = 400;
 
 /// What a transport writes; `Close` ends the connection.
 #[derive(Debug)]
@@ -36,6 +44,103 @@ pub struct Conn {
     pub label: String,
     tx: mpsc::UnboundedSender<Out>,
     queued: Arc<AtomicUsize>,
+    inbound: Arc<Inbound>,
+}
+
+/// Received bytes the node task has not processed yet, and the reader's
+/// wake-up; and whether the node gave up on the connection.
+#[derive(Default)]
+struct Inbound {
+    bytes: AtomicUsize,
+    ready: tokio::sync::Notify,
+    closed: AtomicBool,
+    aborted: AtomicBool,
+    abort: tokio::sync::Notify,
+    ended: tokio::sync::Notify,
+}
+
+impl Inbound {
+    fn release(&self, n: usize) {
+        let before = self.bytes.fetch_sub(n, Ordering::AcqRel);
+        if before > INBOUND_HIGH && before - n <= INBOUND_HIGH {
+            self.ready.notify_one();
+        }
+    }
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.notify_one();
+        self.ended.notify_waiters();
+    }
+    /// Closes without flushing what is queued: the peer stopped reading.
+    fn abort(&self) {
+        self.close();
+        self.aborted.store(true, Ordering::Release);
+        self.abort.notify_waiters();
+    }
+}
+
+/// The transport's reading half: hands received bytes to the node, waiting
+/// while the node is more than [`INBOUND_HIGH`] bytes behind.
+pub struct ConnReader {
+    pub id: u64,
+    inbound: Arc<Inbound>,
+    node: mpsc::UnboundedSender<Cmd>,
+}
+
+impl ConnReader {
+    /// Queues `bytes` for the node; false once the node closed the connection.
+    pub async fn push(&self, bytes: Bytes) -> bool {
+        if self.inbound.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let n = bytes.len();
+        self.inbound.bytes.fetch_add(n, Ordering::AcqRel);
+        if self.node.send(Cmd::Data { conn: self.id, bytes }).is_err() {
+            return false;
+        }
+        while self.inbound.bytes.load(Ordering::Acquire) > INBOUND_HIGH {
+            if self.inbound.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            self.inbound.ready.notified().await;
+        }
+        !self.inbound.closed.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the node closed the connection: stop reading.
+    pub async fn ended(&self) {
+        loop {
+            let notified = self.inbound.ended.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inbound.closed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// The transport closed.
+    pub fn closed(&self) {
+        let _ = self.node.send(Cmd::Closed { conn: self.id });
+    }
+}
+
+/// See [`ConnWriter::abort_signal`].
+pub struct AbortSignal(Arc<Inbound>);
+
+impl AbortSignal {
+    pub async fn aborted(&self) {
+        loop {
+            let notified = self.0.abort.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.0.aborted.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// The transport's half: receive what to write, report what was written.
@@ -43,10 +148,17 @@ pub struct ConnWriter {
     pub id: u64,
     pub rx: mpsc::UnboundedReceiver<Out>,
     queued: Arc<AtomicUsize>,
+    inbound: Arc<Inbound>,
     node: mpsc::UnboundedSender<Cmd>,
 }
 
 impl ConnWriter {
+    /// Resolves once the node drops the connection without flushing it (its
+    /// peer stopped reading); a pending write should be abandoned.
+    pub fn abort_signal(&self) -> AbortSignal {
+        AbortSignal(self.inbound.clone())
+    }
+
     /// Records that `n` queued bytes left for the network.
     pub fn written(&self, n: usize) {
         let before = self.queued.fetch_sub(n, Ordering::AcqRel);
@@ -95,6 +207,7 @@ pub enum Cmd {
     Closed { conn: u64 },
     Drained { conn: u64 },
     ReadDone { conn: u64, piece: u32, begin: u32, data: Vec<u8> },
+    ReadFailed { conn: u64 },
     SendExtension { conn: u64, name: String, payload: Bytes },
     Stats { infohash: Hash, reply: oneshot::Sender<Vec<hm_core::torrent::PeerStats>> },
     Stream { infohash: Hash, op: StreamOp },
@@ -132,6 +245,7 @@ struct Entry {
     t: Torrent,
     meta: Arc<Metainfo>,
     have_dirty: bool,
+    conns: usize,
 }
 
 struct Live {
@@ -192,24 +306,16 @@ impl Node {
         let _ = self.tx.send(Cmd::Remove { infohash });
     }
 
-    /// A new connection for `infohash`: returns the handle the node writes
-    /// through and the half the transport drains. Feed received bytes with
-    /// [`Node::data`] and report the end with [`Node::closed`].
-    pub fn connect(&self, infohash: Hash, label: String) -> (u64, ConnWriter) {
+    /// A new connection for `infohash`: returns the half the transport feeds
+    /// received bytes to (and reports the end through) and the half it drains.
+    pub fn connect(&self, infohash: Hash, label: String) -> (ConnReader, ConnWriter) {
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed) as u64;
         let (tx, rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        let conn = Conn { id, label, tx, queued: queued.clone() };
+        let inbound = Arc::new(Inbound::default());
+        let conn = Conn { id, label, tx, queued: queued.clone(), inbound: inbound.clone() };
         let _ = self.tx.send(Cmd::Connect { infohash, conn });
-        (id, ConnWriter { id, rx, queued, node: self.tx.clone() })
-    }
-
-    pub fn data(&self, conn: u64, bytes: Bytes) {
-        let _ = self.tx.send(Cmd::Data { conn, bytes });
-    }
-
-    pub fn closed(&self, conn: u64) {
-        let _ = self.tx.send(Cmd::Closed { conn });
+        (ConnReader { id, inbound: inbound.clone(), node: self.tx.clone() }, ConnWriter { id, rx, queued, inbound, node: self.tx.clone() })
     }
 
     pub fn send_extension(&self, conn: u64, name: &str, payload: Bytes) {
@@ -311,7 +417,7 @@ impl Actor {
                     let shared_meta = Arc::new(meta.clone());
                     let view = View { meta: shared_meta.clone(), have: have.clone() };
                     self.shared.torrents.write().unwrap().insert(ih, view);
-                    self.torrents.insert(ih, Entry { t: Torrent::new(meta, have, config), meta: shared_meta, have_dirty: false });
+                    self.torrents.insert(ih, Entry { t: Torrent::new(meta, have, config), meta: shared_meta, have_dirty: false, conns: 0 });
                 }
                 let _ = reply.send(());
             }
@@ -322,15 +428,18 @@ impl Actor {
                 for id in ids {
                     if let Some(l) = self.conns.remove(&id) {
                         let _ = l.conn.tx.send(Out::Close);
+                        l.conn.inbound.close();
                         self.by_peer.remove(&(l.infohash, l.peer));
                     }
                 }
             }
             Cmd::Connect { infohash, conn } => {
-                let Some(e) = self.torrents.get_mut(&infohash) else {
+                let Some(e) = self.torrents.get_mut(&infohash).filter(|e| e.conns < MAX_PEERS_PER_TORRENT) else {
                     let _ = conn.tx.send(Out::Close);
+                    conn.inbound.close();
                     return;
                 };
+                e.conns += 1;
                 let peer = e.t.add_peer(now);
                 self.by_peer.insert((infohash, peer), conn.id);
                 self.conns.insert(conn.id, Live { infohash, peer, conn, blocked: false });
@@ -338,16 +447,24 @@ impl Actor {
             }
             Cmd::Data { conn, bytes } => {
                 let Some(l) = self.conns.get(&conn) else { return };
-                let (ih, peer) = (l.infohash, l.peer);
+                let (ih, peer, inbound) = (l.infohash, l.peer, l.conn.inbound.clone());
                 if let Some(e) = self.torrents.get_mut(&ih) {
                     e.t.peer_data(now, peer, &bytes);
+                    self.drain(ih);
+                }
+                inbound.release(bytes.len());
+            }
+            Cmd::ReadFailed { conn } => {
+                if let Some(ih) = self.close_conn(conn, false) {
                     self.drain(ih);
                 }
             }
             Cmd::Closed { conn } => {
                 if let Some(l) = self.conns.remove(&conn) {
                     self.by_peer.remove(&(l.infohash, l.peer));
+                    l.conn.inbound.close();
                     if let Some(e) = self.torrents.get_mut(&l.infohash) {
+                        e.conns -= 1;
                         e.t.peer_closed(now, l.peer);
                         let _ = self.events.send(NodeEvent::PeerClosed { infohash: l.infohash, conn });
                         self.drain(l.infohash);
@@ -399,6 +516,26 @@ impl Actor {
         }
     }
 
+    /// Ends a connection from this side: the torrent forgets the peer, the
+    /// transport closes. The caller drains the torrent's events.
+    fn close_conn(&mut self, conn: u64, abort: bool) -> Option<Hash> {
+        let l = self.conns.remove(&conn)?;
+        let _ = l.conn.tx.send(Out::Close);
+        if abort {
+            l.conn.inbound.abort();
+        } else {
+            l.conn.inbound.close();
+        }
+        self.by_peer.remove(&(l.infohash, l.peer));
+        let now = self.now();
+        if let Some(e) = self.torrents.get_mut(&l.infohash) {
+            e.conns -= 1;
+            e.t.peer_closed(now, l.peer);
+            let _ = self.events.send(NodeEvent::PeerClosed { infohash: l.infohash, conn });
+        }
+        Some(l.infohash)
+    }
+
     fn conn_of(&self, ih: Hash, peer: PeerId) -> Option<u64> {
         self.by_peer.get(&(ih, peer)).copied()
     }
@@ -414,6 +551,11 @@ impl Actor {
                     let l = self.conns.get_mut(&id).unwrap();
                     let n = data.len();
                     let queued = l.conn.queued.fetch_add(n, Ordering::AcqRel) + n;
+                    if queued > MAX_QUEUED {
+                        tracing::debug!(conn = id, queued, "closing a connection that does not read");
+                        self.close_conn(id, true);
+                        continue;
+                    }
                     let _ = l.conn.tx.send(Out::Data(Bytes::from(data)));
                     if queued > HIGH_WATER && !l.blocked {
                         l.blocked = true;
@@ -425,6 +567,10 @@ impl Actor {
                     if let Some(id) = self.conn_of(ih, peer) {
                         if let Some(l) = self.conns.remove(&id) {
                             let _ = l.conn.tx.send(Out::Close);
+                            l.conn.inbound.close();
+                            if let Some(e) = self.torrents.get_mut(&ih) {
+                                e.conns -= 1;
+                            }
                         }
                         self.by_peer.remove(&(ih, peer));
                         let _ = self.events.send(NodeEvent::PeerClosed { infohash: ih, conn: id });
@@ -441,7 +587,10 @@ impl Actor {
                             Ok(data) => {
                                 let _ = tx.send(Cmd::ReadDone { conn: id, piece, begin, data });
                             }
-                            Err(err) => tracing::warn!(%err, "read for upload"),
+                            Err(err) => {
+                                tracing::warn!(%err, "read for upload");
+                                let _ = tx.send(Cmd::ReadFailed { conn: id });
+                            }
                         }
                     });
                 }
@@ -525,12 +674,17 @@ pub fn random_u64() -> u64 {
 pub fn node_key(store: &Store) -> Result<[u8; 32]> {
     let path = store.root().join("node.key");
     if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(seed) = <[u8; 32]>::try_from(bytes.as_slice()) {
-            return Ok(seed);
-        }
+        // Replacing a damaged key would silently change the node's identity and DTLS fingerprint.
+        let seed = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| anyhow::anyhow!("{} is not a 32-byte key", path.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        return Ok(seed);
     }
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed)?;
-    std::fs::write(&path, seed)?;
+    // The private key: readable by this user alone.
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(&seed)?;
     Ok(seed)
 }

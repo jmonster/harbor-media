@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 pub const BLOCK: usize = 16 * 1024;
 pub type Hash = [u8; 32];
 pub const ZERO: Hash = [0; 32];
+/// Most hashes one BEP 52 request may ask for: the reply (256 KiB) fits
+/// [`crate::wire::MAX_MESSAGE`], and a 48-byte request cannot make a peer
+/// queue megabytes.
+pub const MAX_HASHES: u64 = 8192;
 
 /// SHA-256 of the bencoded info dictionary.
 pub fn infohash(info: &[u8]) -> Hash {
@@ -210,7 +214,7 @@ impl FileTree {
     /// Shape check shared by requests and responses: `length` hashes from
     /// `base` at `index`, `length` a power of two, `index` aligned to it.
     fn check_shape(&self, base: u32, index: u64, length: u64, proof_layers: u32) -> Result<u32, MerkleError> {
-        if length == 0 || !length.is_power_of_two() || index % length != 0 || base > self.height || length > 1 << 20 {
+        if length == 0 || !length.is_power_of_two() || index % length != 0 || base > self.height || length > MAX_HASHES {
             return Err(MerkleError::BadRequest);
         }
         let top = base + ceil_log2(length);
@@ -421,6 +425,14 @@ mod tests {
         let (root, len, mut layer) = hasher.finish();
         layer[2][0] ^= 1;
         assert_eq!(FileTree::with_piece_layer(root, len, piece, &layer).unwrap_err(), MerkleError::Mismatch);
+    }
+
+    #[test]
+    fn hash_requests_are_bounded() {
+        let piece = BLOCK as u64;
+        let tree = FileTree::new([1; 32], 4 * MAX_HASHES * piece, piece);
+        assert_eq!(tree.proof(0, 0, 2 * MAX_HASHES, 0), Err(MerkleError::BadRequest));
+        assert_eq!(tree.check_shape(0, 0, MAX_HASHES, 2), Ok(ceil_log2(MAX_HASHES)));
     }
 
     #[test]

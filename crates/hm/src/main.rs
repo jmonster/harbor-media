@@ -127,7 +127,7 @@ async fn get(torrent: PathBuf, peers: Vec<std::net::SocketAddr>, store: PathBuf,
         println!("complete");
         return Ok(());
     }
-    let utp = if utp { Some(hm_net::utp::Utp::listen(node.clone(), "0.0.0.0:0".parse()?).await?) } else { None };
+    let utp = if utp { Some(hm_net::utp::Utp::listen(node.clone(), "0.0.0.0:0".parse()?, tcp::Limits::default()).await?) } else { None };
     for p in &peers {
         match &utp {
             Some(u) => u.connect(&node, ih, *p).await?,
@@ -153,9 +153,10 @@ async fn seed(torrent: PathBuf, store: PathBuf, tcp_addr: std::net::SocketAddr, 
     let entry = store.load(&ih)?.context("torrent is not in the store")?;
     let node = client_node(&store);
     node.add(entry.meta, entry.have, Fetch::Everything).await;
-    let addr = tcp::listen(node.clone(), tcp_addr).await?;
+    let limits = tcp::Limits::default();
+    let addr = tcp::listen(node.clone(), tcp_addr, limits.clone()).await?;
     // uTP on the same port number.
-    hm_net::utp::Utp::listen(node.clone(), addr).await?;
+    hm_net::utp::Utp::listen(node.clone(), addr, limits).await?;
     for p in &peers {
         tcp::connect(&node, ih, *p).await?;
     }

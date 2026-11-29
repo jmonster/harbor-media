@@ -4,6 +4,7 @@
   "type": "module",
   "devDependencies": {
     "@playwright/test": "1.64.1",
+    "selenium-webdriver": "4.40.0",
     "typescript": "5.9.3"
   }
 }
