@@ -1,0 +1,234 @@
+//! HTTP under `/media/*`: `.torrent` files with piece layers and this node's
+//! web seed URL, and the web seed itself (BEP 19, single byte ranges), served
+//! only from verified pieces.
+
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use anyhow::Result;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use hm_core::bitfield::Bitfield;
+use hm_core::merkle::Hash;
+use hm_core::metainfo::{self, Metainfo};
+use hm_net::store::Store;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+pub struct Torrent {
+    pub meta: Metainfo,
+    pub have: Bitfield,
+}
+
+pub struct Library {
+    pub store: Store,
+    pub public: String,
+    pub torrents: RwLock<HashMap<Hash, Torrent>>,
+}
+
+impl Library {
+    pub fn load(store: Store, public: String) -> Result<Self> {
+        let mut torrents = HashMap::new();
+        for ih in store.list()? {
+            if let Some(e) = store.load(&ih)? {
+                torrents.insert(ih, Torrent { meta: e.meta, have: e.have });
+            }
+        }
+        Ok(Self { store, public, torrents: RwLock::new(torrents) })
+    }
+
+    pub fn len(&self) -> usize {
+        self.torrents.read().unwrap().len()
+    }
+}
+
+pub fn router(library: Arc<Library>, web: Option<PathBuf>) -> Router {
+    let mut r = Router::new().route("/media/{*rest}", get(media).head(media).options(preflight)).with_state(library);
+    if let Some(dir) = web {
+        r = r.fallback(move |method: Method, uri: axum::http::Uri| static_file(dir.clone(), method, uri));
+    }
+    r
+}
+
+fn cors(h: &mut HeaderMap) {
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("Content-Range, Content-Length, Accept-Ranges"));
+}
+
+async fn preflight() -> Response {
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    cors(r.headers_mut());
+    r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Range"));
+    r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, HEAD"));
+    r.headers_mut().insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    r
+}
+
+fn status(code: StatusCode) -> Response {
+    let mut r = code.into_response();
+    cors(r.headers_mut());
+    r
+}
+
+/// Parses a single `bytes=a-b`, `bytes=a-` or `bytes=-n` range against `len`.
+/// `None` means serve the whole body; `Some(Err)` is unsatisfiable.
+fn parse_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (start, end) = match (a.trim(), b.trim()) {
+        ("", n) => {
+            let n: u64 = n.parse().ok()?;
+            if n == 0 {
+                return Some(Err(()));
+            }
+            (len.saturating_sub(n), len)
+        }
+        (a, "") => (a.parse().ok()?, len),
+        (a, b) => (a.parse().ok()?, b.parse::<u64>().ok()?.saturating_add(1).min(len)),
+    };
+    if start >= end || start >= len {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end)))
+}
+
+pub fn mime_for(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "opus" | "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "wasm" => "application/wasm",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path<String>, headers: HeaderMap) -> Response {
+    if let Some(hex) = rest.strip_suffix(".torrent") {
+        let Some(ih) = metainfo::parse_hex::<32>(hex) else { return status(StatusCode::NOT_FOUND) };
+        let torrents = lib.torrents.read().unwrap();
+        let Some(t) = torrents.get(&ih) else { return status(StatusCode::NOT_FOUND) };
+        let mut meta = t.meta.clone();
+        meta.url_list = vec![format!("{}/media/{}/", lib.public, hex)];
+        let mut r = Response::new(Body::from(meta.to_torrent()));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-bittorrent"));
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+        cors(r.headers_mut());
+        return r;
+    }
+    let Some((hex, path)) = rest.split_once('/') else { return status(StatusCode::NOT_FOUND) };
+    let Some(ih) = metainfo::parse_hex::<32>(hex) else { return status(StatusCode::NOT_FOUND) };
+    let (meta, file, len) = {
+        let torrents = lib.torrents.read().unwrap();
+        let Some(t) = torrents.get(&ih) else { return status(StatusCode::NOT_FOUND) };
+        let Some(file) = t.meta.info.file_by_path(path) else { return status(StatusCode::NOT_FOUND) };
+        (t.meta.clone(), file, t.meta.info.files[file].len)
+    };
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| parse_range(v, len));
+    let (start, end, partial) = match range {
+        None => (0, len, false),
+        Some(Ok((a, b))) => (a, b, true),
+        Some(Err(())) => {
+            let mut r = status(StatusCode::RANGE_NOT_SATISFIABLE);
+            r.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{len}")).unwrap());
+            return r;
+        }
+    };
+    // Serve only verified bytes.
+    {
+        let torrents = lib.torrents.read().unwrap();
+        let t = &torrents[&ih];
+        let f = &t.meta.info.files[file];
+        let pl = t.meta.info.piece_len;
+        if end > start {
+            let first = f.first_piece + (start / pl) as u32;
+            let last = f.first_piece + ((end - 1) / pl) as u32;
+            if !(first..=last).all(|p| t.have.get(p as usize)) {
+                return status(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    }
+    let mut r = if method == Method::HEAD || end == start {
+        Response::new(Body::empty())
+    } else {
+        let mut fh = match tokio::fs::File::open(lib.store.file_path(&meta, file)).await {
+            Ok(f) => f,
+            Err(_) => return status(StatusCode::NOT_FOUND),
+        };
+        if fh.seek(SeekFrom::Start(start)).await.is_err() {
+            return status(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Response::new(Body::from_stream(ReaderStream::with_capacity(fh.take(end - start), 256 * 1024)))
+    };
+    let h = r.headers_mut();
+    cors(h);
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_for(path)));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+    if partial {
+        *r.status_mut() = StatusCode::PARTIAL_CONTENT;
+        r.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{}/{len}", end - 1)).unwrap());
+    }
+    r
+}
+
+async fn static_file(dir: PathBuf, method: Method, uri: axum::http::Uri) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let rel = uri.path().trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.split('/').any(|c| c == ".." || c.is_empty()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = dir.join(rel);
+    let Ok(mut f) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).await.is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut r = Response::new(Body::from(bytes));
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_for(rel)));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if rel == "sw.js" {
+        r.headers_mut().insert("Service-Worker-Allowed", HeaderValue::from_static("/"));
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_range;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("bytes=0-", 10), Some(Ok((0, 10))));
+        assert_eq!(parse_range("bytes=2-4", 10), Some(Ok((2, 5))));
+        assert_eq!(parse_range("bytes=-3", 10), Some(Ok((7, 10))));
+        assert_eq!(parse_range("bytes=5-100", 10), Some(Ok((5, 10))));
+        assert_eq!(parse_range("bytes=10-", 10), Some(Err(())));
+        assert_eq!(parse_range("bytes=0-1,3-4", 10), None);
+    }
+}

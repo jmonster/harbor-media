@@ -1,0 +1,20 @@
+[package]
+name = "hm-node"
+description = "The Harbor media seeder: a full swarm member beside each Polycentric server."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hm-core = { path = "../hm-core" }
+hm-net = { path = "../hm-net" }
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

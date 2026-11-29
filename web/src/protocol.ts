@@ -1,0 +1,34 @@
+/** Messages between the service worker, the owner window, pages and the storage worker. */
+
+/** Service worker → owner, on a MessagePort per range request. */
+export type RangeOpen = { type: "open"; infohash: string; path: string; start: number; end: number | null };
+/** Owner → service worker. */
+export type RangeReply =
+  | { type: "head"; length: number; mime: string }
+  | { type: "chunk"; data: ArrayBuffer }
+  | { type: "end" }
+  | { type: "error"; status: number; message: string };
+/** Service worker → owner after `head`. */
+export type RangeControl = { type: "pull" } | { type: "cancel" };
+
+/** Pages ↔ owner on the `harbor-media` BroadcastChannel. */
+export type Broadcast =
+  | { type: "playhead"; infohash: string; path: string; time: number; duration: number }
+  | { type: "watch"; infohash: string; origin: string }
+  | { type: "piece"; infohash: string; piece: number; source: string }
+  | { type: "state"; infohash: string; pieceCount: number; sources: (string | null)[]; peers: PeerView[] };
+
+export type PeerView = { id: number; label: string; downloaded: number; uploaded: number; pieces: number };
+
+export const CHANNEL = "harbor-media";
+export const OWNER_LOCK = "harbor-media-owner";
+
+export function mimeFor(path: string): string {
+  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  return (
+    {
+      mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", mkv: "video/x-matroska",
+      mp3: "audio/mpeg", m4a: "audio/mp4", aac: "audio/mp4", opus: "audio/ogg", ogg: "audio/ogg", flac: "audio/flac",
+    } as Record<string, string>
+  )[ext] ?? "application/octet-stream";
+}

@@ -1,0 +1,13 @@
+[package]
+name = "hm-net"
+description = "Native adapter for hm-core: storage, TCP, uTP, DHT and the WebRTC Direct listener."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hm-core = { path = "../hm-core" }
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

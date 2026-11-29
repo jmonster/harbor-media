@@ -1,0 +1,13 @@
+[package]
+name = "hm"
+description = "The harbor-media command: make torrents, publish and seed."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hm-core = { path = "../hm-core" }
+hm-net = { path = "../hm-net" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }

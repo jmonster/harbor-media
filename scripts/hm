@@ -11,12 +11,78 @@ export TMPDIR="$HM_TMP/tmp"
 export BUN_INSTALL_CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-$HM_TMP/cache/bun}"
 mkdir -p "$TMPDIR"
 
+WEB_OUT="$HM_TMP/web"
+WASM_PKG="$HM_TMP/wasm-pkg"
+
+build_native() { cargo build --release -p hm -p hm-node; }
+
+build_web() {
+  cargo build --release -p hm-wasm --target wasm32-unknown-unknown
+  rm -rf "$WASM_PKG"
+  wasm-bindgen --target web --out-dir "$WASM_PKG" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/hm_wasm.wasm"
+  ln -sfn "$WASM_PKG" web/src/wasm
+  (cd web && { [[ -d node_modules ]] || bun install --frozen-lockfile; })
+  rm -rf "$WEB_OUT"
+  mkdir -p "$WEB_OUT"
+  (cd web && bun build src/demo.ts src/sw.ts src/storage.ts --outdir "$WEB_OUT" --target browser --minify-syntax)
+  cp web/index.html "$WASM_PKG/hm_wasm_bg.wasm" "$WEB_OUT/"
+}
+
+BIN="$CARGO_TARGET_DIR/release"
+FIXTURES="$HM_TMP/fixtures"
+
+# A 90 s 720p H.264/AAC MP4 with its index at the end, as cameras write them.
+fixture_video() {
+  local out="$FIXTURES/clip.mp4"
+  if [[ ! -s "$out" ]]; then
+    mkdir -p "$FIXTURES"
+    ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=90" \
+      -f lavfi -i "sine=frequency=440:duration=90" -c:v libx264 -preset veryfast -b:v 3M -g 60 \
+      -pix_fmt yuv420p -c:a aac -b:a 128k "$out.partial.mp4"
+    mv "$out.partial.mp4" "$out"
+  fi
+  printf '%s' "$out"
+}
+
+# Starts hm-node over a fresh store holding the fixture; sets NODE_PID, INFOHASH, MEDIA_PATH, BASE.
+start_d1() {
+  local port="${1:-8080}" dir="$HM_TMP/d1"
+  rm -rf "$dir"; mkdir -p "$dir"
+  local clip; clip="$(fixture_video)"
+  INFOHASH="$("$BIN/hm" make "$clip" --output "$dir/clip.torrent" --store "$dir/store")"
+  MEDIA_PATH="clip.mp4"
+  BASE="http://127.0.0.1:$port"
+  "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$port" --web "$WEB_OUT" > "$dir/node.log" 2>&1 &
+  NODE_PID=$!
+  trap 'kill $NODE_PID 2>/dev/null || true' EXIT
+  for _ in $(seq 50); do curl -sf "$BASE/media/$INFOHASH.torrent" -o /dev/null && return 0; sleep 0.1; done
+  echo "hm-node did not start; see $dir/node.log" >&2; return 1
+}
+
+playwright() {
+  (cd web && HM_TMP="$HM_TMP" npx playwright test "$@")
+}
+
 usage() { sed -n '/^## Commands/,/^Scratch/p' AGENTS.md; exit 2; }
 
 case "${1:-}" in
   test)
     case "${2:-}" in
       core) cargo test -p hm-core ;;
+      native) cargo test --workspace --exclude hm-wasm ;;
+      *) usage ;;
+    esac ;;
+  build) build_native; build_web ;;
+  demo)
+    build_native; build_web
+    case "${2:-}" in
+      d1) start_d1 8080; echo "D1: open $BASE/?t=$INFOHASH&path=$MEDIA_PATH"; wait "$NODE_PID" ;;
+      *) usage ;;
+    esac ;;
+  check)
+    build_native; build_web
+    case "${2:-}" in
+      d1) start_d1 18080; HM_BASE="$BASE" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" playwright tests/d1.spec.ts "${@:3}" ;;
       *) usage ;;
     esac ;;
   *) usage ;;

@@ -1,0 +1,15 @@
+[package]
+name = "hm-wasm"
+description = "hm-core for browsers, through wasm-bindgen."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hm-core = { path = "../hm-core" }
+js-sys = "0.3"
+wasm-bindgen = "=0.2.126"
