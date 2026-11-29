@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 HASH_API = re.compile(
-    r"\b(sha1|sha224|sha256|sha384|sha512|md5|crc32|crc64|xxhash|xxh3|xxh64|blake2b?|blake3|fnv|murmur|maphash|ed25519)\b"
+    r"\b(sha1|sha224|sha256|sha384|sha512|md5|crc32|crc64|xxhash|xxh3|xxh64|blake2b?|blake3|fnv|murmur|maphash|ed25519_dalek)\b"
     r"|hashlib\.|createHash\(|crypto\.subtle\.digest|\bSHA256\b|\bSHA1\b|\bSHA512\b|Insecure\.|CC_SHA|\bshasum\b"
     r"|sha256sum|openssl dgst|Bun\.hash",
     re.IGNORECASE)

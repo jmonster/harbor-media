@@ -194,3 +194,54 @@ fn a_corrupt_web_seed_is_caught_by_the_merkle_roots() {
     assert!(!viewer.t.have_piece(1));
     assert!(viewer.t.have_piece(0));
 }
+
+#[test]
+fn losing_the_web_seed_and_a_peer_mid_stream_leaves_the_other_peer_serving() {
+    let a = content(4_000_000, 7);
+    let meta = torrent_of(&[("v.mp4", &a)], 64 * 1024);
+    let mut seed_a = Node::new(meta.clone(), Some(vec![a.clone()]), Fetch::Everything, 11);
+    let mut seed_b = Node::new(meta.clone(), Some(vec![a.clone()]), Fetch::Everything, 12);
+    let mut viewer = Node::new(meta, None, Fetch::Streaming, 13);
+    viewer.t.add_web_seed(0);
+    let va = viewer.t.add_peer(0);
+    let vb = viewer.t.add_peer(0);
+    let a_v = seed_a.t.add_peer(0);
+    let b_v = seed_b.t.add_peer(0);
+    viewer.t.open_stream(0, 1, 0, 0);
+    // The web seed answers nothing yet: drop its requests as failures, as a dead server does.
+    let mut now = 0;
+    let links = [(0, va, 1, a_v), (0, vb, 2, b_v)];
+    for _ in 0..3 {
+        let mut gets = Vec::new();
+        while let Some(ev) = viewer.t.poll() {
+            match ev {
+                Event::HttpGet { id, .. } => gets.push(id),
+                Event::Send { peer, data } => {
+                    if peer == va { seed_a.t.peer_data(now, a_v, &data) } else { seed_b.t.peer_data(now, b_v, &data) }
+                }
+                _ => {}
+            }
+        }
+        for id in gets {
+            viewer.t.web_seed_done(now, id, false);
+        }
+        pump(&mut [&mut viewer, &mut seed_a, &mut seed_b], &links, None, now);
+        now += 100;
+    }
+    viewer.t.peer_closed(now, va);
+    for _ in 0..50 {
+        now += 500;
+        viewer.t.tick(now);
+        viewer.t.advance_stream(now, 1, 3_000_000);
+        while let Some(ev) = viewer.t.poll() {
+            match ev {
+                Event::HttpGet { id, .. } => viewer.t.web_seed_done(now, id, false),
+                Event::Send { peer, data } if peer == vb => seed_b.t.peer_data(now, b_v, &data),
+                Event::PieceVerified { .. } | Event::Send { .. } => {}
+                _ => {}
+            }
+        }
+        pump(&mut [&mut viewer, &mut seed_b], &[(0, vb, 1, b_v)], None, now);
+    }
+    assert!(viewer.t.have_range(0, 3_000_000, 3_100_000));
+}

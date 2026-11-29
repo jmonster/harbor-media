@@ -52,12 +52,37 @@ start_d1() {
   INFOHASH="$("$BIN/hm" make "$clip" --output "$dir/clip.torrent" --store "$dir/store")"
   MEDIA_PATH="clip.mp4"
   BASE="http://127.0.0.1:$port"
-  "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$port" --web "$WEB_OUT" > "$dir/node.log" 2>&1 &
+  "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$port" --tcp 127.0.0.1:0 --no-rtc --web "$WEB_OUT" > "$dir/node.log" 2>&1 &
   NODE_PID=$!
-  trap 'kill $NODE_PID 2>/dev/null || true' EXIT
+  PIDS+=("$NODE_PID")
   for _ in $(seq 50); do curl -sf "$BASE/media/$INFOHASH.torrent" -o /dev/null && return 0; sleep 0.1; done
   echo "hm-node did not start; see $dir/node.log" >&2; return 1
 }
+
+# start_node <name> <http port> <tcp port> <rtc port> [hm-node args]: a node over its own store of the fixture.
+# Sets NODE_<name>_PID and NODE_<name>_KEY.
+start_node() {
+  local name="$1" http="$2" tcp="$3" rtc="$4"; shift 4
+  local dir="$HM_TMP/nodes/$name"
+  rm -rf "$dir"; mkdir -p "$dir"
+  local clip; clip="$(fixture_video)"
+  INFOHASH="$("$BIN/hm" make "$clip" --output "$dir/clip.torrent" --store "$dir/store" 2>/dev/null)"
+  MEDIA_PATH="clip.mp4"
+  "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$http" --tcp "127.0.0.1:$tcp" --rtc "127.0.0.1:$rtc" "$@" > "$dir/node.log" 2>&1 &
+  local pid=$!
+  PIDS+=("$pid")
+  printf -v "NODE_${name}_PID" '%s' "$pid"
+  for _ in $(seq 50); do
+    if curl -sf "http://127.0.0.1:$http/media/node.json" -o "$dir/node.json"; then
+      printf -v "NODE_${name}_KEY" '%s' "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["key"])' "$dir/node.json")"
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "hm-node $name did not start; see $dir/node.log" >&2; return 1
+}
+PIDS=()
+trap 'for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null; done; true' EXIT
 
 playwright() {
   (cd web && HM_TMP="$HM_TMP" npx playwright test "$@")
@@ -77,12 +102,28 @@ case "${1:-}" in
     build_native; build_web
     case "${2:-}" in
       d1) start_d1 8080; echo "D1: open $BASE/?t=$INFOHASH&path=$MEDIA_PATH"; wait "$NODE_PID" ;;
+      d2)
+        start_node A 8080 6881 6882 --web "$WEB_OUT"
+        start_node B 8090 6891 6892 --no-web-seed
+        echo "D2: open http://127.0.0.1:8080/?t=$INFOHASH&path=$MEDIA_PATH&nodes=http://127.0.0.1:8090"
+        echo "    then stop the web seed: kill $NODE_A_PID"
+        wait ;;
       *) usage ;;
     esac ;;
   check)
     build_native; build_web
     case "${2:-}" in
       d1) start_d1 18080; HM_BASE="$BASE" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" playwright tests/d1.spec.ts "${@:3}" ;;
+      d2)
+        /opt/homebrew/opt/python@3.15/bin/python3.15 -I scripts/libtorrent-interop.py "$BIN/hm" "$HM_TMP/lt-interop"
+        for project in chromium webkit; do
+          start_node A 18080 16881 16882 --web "$WEB_OUT"
+          start_node B 18090 16891 16892 --no-web-seed
+          HM_BASE="http://127.0.0.1:18080" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" HM_NODE_B="http://127.0.0.1:18090" \
+            HM_NODE_B_KEY="$NODE_B_KEY" HM_WEBSEED_PID="$NODE_A_PID" playwright tests/d2.spec.ts --project="$project" "${@:3}"
+          kill "$NODE_A_PID" "$NODE_B_PID" 2>/dev/null || true
+          wait "$NODE_A_PID" "$NODE_B_PID" 2>/dev/null || true
+        done ;;
       *) usage ;;
     esac ;;
   *) usage ;;

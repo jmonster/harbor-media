@@ -41,7 +41,10 @@ This repository is standalone. It decorates Harbor and is not a fork: the engine
 | `scripts/hm test core` | `hm-core` unit tests. |
 | `scripts/hm build` | Native binaries, the WASM package and the web bundle. |
 | `scripts/hm demo <milestone>` | Run a milestone's demo; prints the URL. |
-| `scripts/hm check <milestone>` | Run a milestone's automated check. |
+| `scripts/hm check <milestone>` | Run a milestone's automated check (Playwright in Google Chrome and WebKit; D2 also runs `scripts/libtorrent-interop.py` with Homebrew's `libtorrent-rasterbar` under `python3.15`). |
+| `scripts/hm test native` | Every native crate's tests. |
+
+Browser checks drive Google Chrome (Playwright's Chromium lacks H.264/AAC) and Playwright's WebKit, each page in its own persistent profile (WebKit offers OPFS only outside ephemeral sessions). Page state for checks comes from `window.harborMedia.snapshot()`, which is synchronous: Playwright's `waitForFunction` does not await async predicates.
 
 Scratch, build output and caches go under `HM_TMP` (`CARGO_TARGET_DIR`, demo data, browser profiles), which `scripts/hm` sets to `~/.cache/harbor-media` unless the environment or an untracked `scripts/hm.local` names another directory. Nothing there is retained.
 

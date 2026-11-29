@@ -11,3 +11,4 @@ hm-core = { path = "../hm-core" }
 hm-net = { path = "../hm-net" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }

@@ -6,6 +6,7 @@
 import init, { Swarm } from "./wasm/hm_wasm.js";
 import { type Broadcast, CHANNEL, type PeerView, type RangeControl, type RangeOpen, type RangeReply, mimeFor } from "./protocol";
 import type { StorageReply, StorageRequest } from "./storage";
+import { type Contact, DirectSession } from "./rtc-direct";
 
 type FileInfo = { path: string; length: number; firstPiece: number; pieces: number };
 type Ctx = {
@@ -18,7 +19,20 @@ type Ctx = {
   http: Map<number, AbortController>;
   sources: (string | null)[];
   saveTimer?: ReturnType<typeof setTimeout>;
+  /** Live peers: the channel each wire session runs on, and who it is. */
+  channels: Map<number, RTCDataChannel>;
+  labels: Map<number, string>;
+  /** Node keys this swarm has a channel to or is opening one to. */
+  nodes: Set<string>;
 };
+
+/** At most this many peers per swarm. */
+const MAX_PEERS = 30;
+/** At most this many RTCPeerConnections created per page. */
+const MAX_CONNECTIONS = 400;
+const SEND_CHUNK = 64 * 1024;
+const BUFFER_HIGH = 1 << 20;
+const BUFFER_LOW = 256 << 10;
 
 /** Bytes handed to the player per chunk. */
 const CHUNK = 512 * 1024;
@@ -42,7 +56,12 @@ export class Owner {
   private nextStorage = 1;
   private storageReplies = new Map<number, (reply: StorageReply) => void>();
   private swarms = new Map<string, Promise<Ctx>>();
+  private open_ = new Map<string, Ctx>();
   private origins = new Map<string, string>();
+  private nodeOrigins = new Map<string, string[]>();
+  private sessions = new Map<string, Promise<DirectSession>>();
+  /** RTCPeerConnections this page created. */
+  connectionsCreated = 0;
   private channel = new BroadcastChannel(CHANNEL);
   private nextStream = 1;
   private peerId = randomPeerId();
@@ -57,6 +76,7 @@ export class Owner {
       resolve?.(event.data);
     };
     this.channel.onmessage = (event: MessageEvent<Broadcast>) => this.onBroadcast(event.data);
+    this.channel.postMessage({ type: "owner-ready" } satisfies Broadcast);
     setInterval(() => {
       for (const pending of this.swarms.values())
         pending.then((ctx) => {
@@ -87,7 +107,13 @@ export class Owner {
   private onBroadcast(msg: Broadcast) {
     if (msg.type === "watch") {
       this.origins.set(msg.infohash, msg.origin);
-      this.swarm(msg.infohash).then((ctx) => this.publishState(ctx), () => undefined);
+      const known = this.swarms.has(msg.infohash);
+      if (msg.nodes) this.nodeOrigins.set(msg.infohash, msg.nodes);
+      this.swarm(msg.infohash).then((ctx) => {
+        // A range request may have opened the swarm before this message arrived.
+        if (known) for (const origin of msg.nodes ?? []) this.discoverNode(ctx, origin);
+        this.publishState(ctx);
+      }, () => undefined);
     } else if (msg.type === "playhead") {
       this.swarms.get(msg.infohash)?.then((ctx) => {
         const file = ctx.files.findIndex((f) => f.path === msg.path);
@@ -106,7 +132,7 @@ export class Owner {
     if (!pending) {
       pending = this.open(infohash);
       this.swarms.set(infohash, pending);
-      pending.catch(() => this.swarms.delete(infohash));
+      pending.then((ctx) => this.open_.set(infohash, ctx), () => this.swarms.delete(infohash));
     }
     return pending;
   }
@@ -138,10 +164,96 @@ export class Owner {
       waiters: new Map(),
       http: new Map(),
       sources: Array.from({ length: swarm.pieceCount() }, (_, p) => (swarm.havePiece(p) ? "stored" : null)),
+      channels: new Map(),
+      labels: new Map(),
+      nodes: new Set(),
     };
     for (let i = 0; i < urls.length; i++) swarm.addWebSeed(now());
     this.pump(ctx);
+    for (const nodeOrigin of [origin, ...(this.nodeOrigins.get(infohash) ?? [])]) this.discoverNode(ctx, nodeOrigin);
     return ctx;
+  }
+
+  /** Learns a native node's contact from its server and joins it. */
+  private discoverNode(ctx: Ctx, origin: string) {
+    fetch(`${origin}/media/node.json`)
+      .then((r) => (r.ok ? (r.json() as Promise<Contact>) : Promise.reject(new Error(`node.json ${r.status}`))))
+      .then((contact) => this.joinNode(ctx, contact))
+      .catch((error) => console.debug("node discovery", origin, error));
+  }
+
+  /** The one session to a node, shared by every torrent. */
+  private session(contact: Contact, label: string): Promise<DirectSession> {
+    let pending = this.sessions.get(contact.key);
+    if (!pending) {
+      if (this.connectionsCreated >= MAX_CONNECTIONS) return Promise.reject(new Error("Connection budget spent"));
+      this.connectionsCreated++;
+      pending = DirectSession.connect(contact, label);
+      this.sessions.set(contact.key, pending);
+      pending.then((s) => s.lost.then(() => this.sessions.delete(contact.key)), () => this.sessions.delete(contact.key));
+    }
+    return pending;
+  }
+
+  async joinNode(ctx: Ctx, contact: Contact) {
+    if (ctx.nodes.has(contact.key) || ctx.channels.size >= MAX_PEERS) return;
+    ctx.nodes.add(contact.key);
+    try {
+      const label = `bt:${ctx.infohash}`;
+      const session = await this.session(contact, label);
+      const channel = await session.channel(label);
+      this.wire(ctx, channel, `node:${contact.key.slice(0, 8)}`, () => ctx.nodes.delete(contact.key));
+    } catch (error) {
+      ctx.nodes.delete(contact.key);
+      console.debug("node session", contact.key.slice(0, 8), error);
+    }
+  }
+
+  /** Runs one wire session on a data channel. */
+  private wire(ctx: Ctx, channel: RTCDataChannel, label: string, onClose: () => void) {
+    const peer = ctx.swarm.addPeer(now());
+    ctx.channels.set(peer, channel);
+    ctx.labels.set(peer, label);
+    channel.bufferedAmountLowThreshold = BUFFER_LOW;
+    channel.onmessage = (event) => {
+      ctx.swarm.peerData(now(), peer, new Uint8Array(event.data as ArrayBuffer));
+      this.pump(ctx);
+    };
+    channel.onbufferedamountlow = () => {
+      ctx.swarm.setPeerBlocked(now(), peer, false);
+      this.pump(ctx);
+    };
+    channel.onclose = () => {
+      if (!ctx.channels.has(peer)) return;
+      ctx.channels.delete(peer);
+      onClose();
+      ctx.swarm.peerClosed(now(), peer);
+      this.pump(ctx);
+    };
+    this.pump(ctx);
+  }
+
+  private send(ctx: Ctx, peer: number, data: Uint8Array) {
+    const channel = ctx.channels.get(peer);
+    if (!channel || channel.readyState !== "open") return;
+    for (let at = 0; at < data.length; at += SEND_CHUNK) channel.send(data.subarray(at, Math.min(at + SEND_CHUNK, data.length)) as Uint8Array<ArrayBuffer>);
+    if (channel.bufferedAmount > BUFFER_HIGH) ctx.swarm.setPeerBlocked(now(), peer, true);
+  }
+
+  private fileOfPiece(ctx: Ctx, piece: number): number {
+    let lo = 0;
+    let hi = ctx.files.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.files[mid].firstPiece <= piece && ctx.files[mid].pieces > 0) lo = mid;
+      else if (ctx.files[mid].firstPiece > piece) hi = mid - 1;
+      else lo = mid;
+    }
+    return lo;
+  }
+
+  private label(ctx: Ctx, source: string): string {
+    return source.startsWith("peer:") ? ctx.labels.get(Number(source.slice(5))) ?? source : source;
   }
 
   private pump(ctx: Ctx) {
@@ -156,16 +268,35 @@ export class Owner {
       case "httpCancel":
         ctx.http.get(ev.id)?.abort();
         break;
+      case "send":
+        this.send(ctx, ev.peer, ev.data);
+        break;
+      case "close": {
+        const channel = ctx.channels.get(ev.peer);
+        ctx.channels.delete(ev.peer);
+        channel?.close();
+        break;
+      }
+      case "read": {
+        const file = this.fileOfPiece(ctx, ev.piece);
+        const offset = (ev.piece - ctx.files[file].firstPiece) * ctx.pieceLength + ev.begin;
+        this.read(ctx.infohash, file, offset, ev.length).then((data) => {
+          ctx.swarm.blockRead(now(), ev.peer, ev.piece, ev.begin, new Uint8Array(data));
+          this.pump(ctx);
+        }, (error) => console.warn("read for upload", error));
+        break;
+      }
       case "piece": {
         const data = ev.data as Uint8Array;
         this.storage.postMessage(
           { op: "write", infohash: ctx.infohash, file: ev.file, offset: ev.offset, data: data.buffer as ArrayBuffer } satisfies StorageRequest,
           [data.buffer],
         );
-        ctx.sources[ev.piece] = ev.source;
+        const source = this.label(ctx, ev.source);
+        ctx.sources[ev.piece] = source;
         for (const resolve of ctx.waiters.get(ev.piece) ?? []) resolve();
         ctx.waiters.delete(ev.piece);
-        this.channel.postMessage({ type: "piece", infohash: ctx.infohash, piece: ev.piece, source: ev.source } satisfies Broadcast);
+        this.channel.postMessage({ type: "piece", infohash: ctx.infohash, piece: ev.piece, source } satisfies Broadcast);
         this.scheduleSave(ctx);
         break;
       }
@@ -277,13 +408,16 @@ export class Owner {
     };
   }
 
-  /** Each piece's source for `infohash` (null while missing), once its swarm is open. */
-  async sources(infohash: string): Promise<(string | null)[]> {
-    return (await this.swarm(infohash)).sources.slice();
+  /** The state of an open swarm, synchronously: peers, each piece's source, and what was served. */
+  snapshot(infohash: string) {
+    const ctx = this.open_.get(infohash);
+    if (!ctx) return undefined;
+    const peers: PeerView[] = (ctx.swarm.peerStats() as any[]).map((p) => ({ id: p.id, label: ctx.labels.get(p.id) ?? `peer:${p.id}`, downloaded: p.downloaded, uploaded: p.uploaded, pieces: p.pieces }));
+    return { peers, sources: ctx.sources.slice(), served: { ranges: this.served.ranges.slice(), bytes: this.served.bytes }, connections: this.connectionsCreated };
   }
 
   publishState(ctx: Ctx) {
-    const peers: PeerView[] = (ctx.swarm.peerStats() as any[]).map((p) => ({ id: p.id, label: `peer:${p.id}`, downloaded: p.downloaded, uploaded: p.uploaded, pieces: p.pieces }));
+    const peers: PeerView[] = (ctx.swarm.peerStats() as any[]).map((p) => ({ id: p.id, label: ctx.labels.get(p.id) ?? `peer:${p.id}`, downloaded: p.downloaded, uploaded: p.uploaded, pieces: p.pieces }));
     this.channel.postMessage({ type: "state", infohash: ctx.infohash, pieceCount: ctx.swarm.pieceCount(), sources: ctx.sources, peers } satisfies Broadcast);
   }
 }

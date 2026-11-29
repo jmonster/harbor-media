@@ -14,9 +14,12 @@ export type RangeControl = { type: "pull" } | { type: "cancel" };
 /** Pages ↔ owner on the `harbor-media` BroadcastChannel. */
 export type Broadcast =
   | { type: "playhead"; infohash: string; path: string; time: number; duration: number }
-  | { type: "watch"; infohash: string; origin: string }
+  | { type: "watch"; infohash: string; origin: string; nodes?: string[] }
+  /** A window became the owner: pages say again what they watch. */
+  | { type: "owner-ready" }
   | { type: "piece"; infohash: string; piece: number; source: string }
   | { type: "state"; infohash: string; pieceCount: number; sources: (string | null)[]; peers: PeerView[] };
+export type Watch = Extract<Broadcast, { type: "watch" }>;
 
 export type PeerView = { id: number; label: string; downloaded: number; uploaded: number; pieces: number };
 

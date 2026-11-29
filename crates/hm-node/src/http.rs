@@ -2,54 +2,45 @@
 //! web seed URL, and the web seed itself (BEP 19, single byte ranges), served
 //! only from verified pieces.
 
-use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
-use anyhow::Result;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use hm_core::bitfield::Bitfield;
-use hm_core::merkle::Hash;
-use hm_core::metainfo::{self, Metainfo};
-use hm_net::store::Store;
+use hm_core::metainfo;
+use hm_net::node::Node;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-pub struct Torrent {
-    pub meta: Metainfo,
-    pub have: Bitfield,
+/// How browsers reach this node without its HTTP: WebRTC Direct addresses,
+/// the DTLS fingerprint they pin, and the node's Ed25519 key that names it.
+#[derive(Clone)]
+pub struct Contact {
+    pub key: String,
+    pub fingerprint: String,
+    pub addresses: Vec<String>,
+    pub tcp: Vec<String>,
 }
 
-pub struct Library {
-    pub store: Store,
+pub struct AppState {
+    pub node: Node,
     pub public: String,
-    pub torrents: RwLock<HashMap<Hash, Torrent>>,
+    pub contact: Option<Contact>,
+    pub web_seed: bool,
 }
 
-impl Library {
-    pub fn load(store: Store, public: String) -> Result<Self> {
-        let mut torrents = HashMap::new();
-        for ih in store.list()? {
-            if let Some(e) = store.load(&ih)? {
-                torrents.insert(ih, Torrent { meta: e.meta, have: e.have });
-            }
-        }
-        Ok(Self { store, public, torrents: RwLock::new(torrents) })
-    }
-
-    pub fn len(&self) -> usize {
-        self.torrents.read().unwrap().len()
-    }
-}
+type Library = AppState;
 
 pub fn router(library: Arc<Library>, web: Option<PathBuf>) -> Router {
-    let mut r = Router::new().route("/media/{*rest}", get(media).head(media).options(preflight)).with_state(library);
+    let mut r = Router::new()
+        .route("/media/node.json", get(node_json))
+        .route("/media/{*rest}", get(media).head(media).options(preflight))
+        .with_state(library);
     if let Some(dir) = web {
         r = r.fallback(move |method: Method, uri: axum::http::Uri| static_file(dir.clone(), method, uri));
     }
@@ -124,12 +115,28 @@ pub fn mime_for(path: &str) -> &'static str {
     }
 }
 
+async fn node_json(State(lib): State<Arc<Library>>) -> Response {
+    let Some(c) = &lib.contact else { return status(StatusCode::NOT_FOUND) };
+    let list = |v: &[String]| v.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(",");
+    let body = format!(
+        "{{\"key\":\"{}\",\"fingerprint\":\"{}\",\"addresses\":[{}],\"tcp\":[{}]}}",
+        c.key,
+        c.fingerprint,
+        list(&c.addresses),
+        list(&c.tcp)
+    );
+    let mut r = Response::new(Body::from(body));
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    cors(r.headers_mut());
+    r
+}
+
 async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path<String>, headers: HeaderMap) -> Response {
     if let Some(hex) = rest.strip_suffix(".torrent") {
         let Some(ih) = metainfo::parse_hex::<32>(hex) else { return status(StatusCode::NOT_FOUND) };
-        let torrents = lib.torrents.read().unwrap();
-        let Some(t) = torrents.get(&ih) else { return status(StatusCode::NOT_FOUND) };
-        let mut meta = t.meta.clone();
+        let Some(view) = lib.node.view(&ih) else { return status(StatusCode::NOT_FOUND) };
+        let mut meta = (*view.meta).clone();
         meta.url_list = vec![format!("{}/media/{}/", lib.public, hex)];
         let mut r = Response::new(Body::from(meta.to_torrent()));
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-bittorrent"));
@@ -139,12 +146,13 @@ async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path
     }
     let Some((hex, path)) = rest.split_once('/') else { return status(StatusCode::NOT_FOUND) };
     let Some(ih) = metainfo::parse_hex::<32>(hex) else { return status(StatusCode::NOT_FOUND) };
-    let (meta, file, len) = {
-        let torrents = lib.torrents.read().unwrap();
-        let Some(t) = torrents.get(&ih) else { return status(StatusCode::NOT_FOUND) };
-        let Some(file) = t.meta.info.file_by_path(path) else { return status(StatusCode::NOT_FOUND) };
-        (t.meta.clone(), file, t.meta.info.files[file].len)
-    };
+    if !lib.web_seed {
+        return status(StatusCode::NOT_FOUND);
+    }
+    let Some(view) = lib.node.view(&ih) else { return status(StatusCode::NOT_FOUND) };
+    let meta = view.meta.clone();
+    let Some(file) = meta.info.file_by_path(path) else { return status(StatusCode::NOT_FOUND) };
+    let len = meta.info.files[file].len;
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| parse_range(v, len));
     let (start, end, partial) = match range {
         None => (0, len, false),
@@ -157,14 +165,12 @@ async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path
     };
     // Serve only verified bytes.
     {
-        let torrents = lib.torrents.read().unwrap();
-        let t = &torrents[&ih];
-        let f = &t.meta.info.files[file];
-        let pl = t.meta.info.piece_len;
+        let f = &meta.info.files[file];
+        let pl = meta.info.piece_len;
         if end > start {
             let first = f.first_piece + (start / pl) as u32;
             let last = f.first_piece + ((end - 1) / pl) as u32;
-            if !(first..=last).all(|p| t.have.get(p as usize)) {
+            if !(first..=last).all(|p| view.have.get(p as usize)) {
                 return status(StatusCode::SERVICE_UNAVAILABLE);
             }
         }
@@ -172,7 +178,7 @@ async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path
     let mut r = if method == Method::HEAD || end == start {
         Response::new(Body::empty())
     } else {
-        let mut fh = match tokio::fs::File::open(lib.store.file_path(&meta, file)).await {
+        let mut fh = match tokio::fs::File::open(lib.node.store.file_path(&meta, file)).await {
             Ok(f) => f,
             Err(_) => return status(StatusCode::NOT_FOUND),
         };

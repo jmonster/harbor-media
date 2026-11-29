@@ -12,7 +12,7 @@ test("plays through the service worker from the web seed, and a seek plays from 
     const v = document.querySelector("video")!;
     return !v.paused && v.currentTime > 1;
   });
-  const before = await page.evaluate(() => (window as any).harborMedia.served());
+  const before = await page.evaluate(() => (window as any).harborMedia.snapshot().served);
   expect(before.ranges.length).toBeGreaterThan(0);
   expect(before.bytes).toBeGreaterThan(0);
 
@@ -26,11 +26,11 @@ test("plays through the service worker from the web seed, and a seek plays from 
     return !v.seeking && !v.paused && v.currentTime > t + 1;
   }, target);
 
-  const after = await page.evaluate(() => (window as any).harborMedia.served());
+  const after = await page.evaluate(() => (window as any).harborMedia.snapshot().served);
   // The seek was answered by a range starting past the first one: the player
   // fetched the new position, not the whole file.
   expect(after.ranges.some((r: { start: number }) => r.start > 0)).toBe(true);
-  const sources: (string | null)[] = await page.evaluate(() => (window as any).harborMedia.sources());
+  const sources: (string | null)[] = await page.evaluate(() => (window as any).harborMedia.snapshot().sources);
   const fetched = sources.filter((s) => s != null);
   expect(fetched.length).toBeGreaterThan(0);
   expect(fetched.every((s) => s!.startsWith("web:"))).toBe(true);

@@ -6,9 +6,13 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use hm_core::bitfield::Bitfield;
 use hm_core::merkle::FileHasher;
-use hm_core::metainfo::{self, NewFile};
+use hm_core::metainfo::{self, Metainfo, NewFile};
+use hm_core::picker::Fetch;
+use hm_net::node::{self, Node, NodeConfig, NodeEvent};
 use hm_net::store::Store;
+use hm_net::tcp;
 
 #[derive(Parser)]
 #[command(name = "hm", about = "Harbor media: BitTorrent v2 torrents for Polycentric posts")]
@@ -35,12 +39,90 @@ enum Command {
         #[arg(long)]
         piece_len: Option<u64>,
     },
+    /// Download a torrent completely from the given peers into a node store.
+    Get {
+        torrent: PathBuf,
+        /// Peers to dial over TCP.
+        #[arg(long, required = true)]
+        peer: Vec<std::net::SocketAddr>,
+        /// Node store the download lands in (`<store>/<infohash>/files/...`).
+        #[arg(long)]
+        store: PathBuf,
+    },
+    /// Seed a torrent whose complete files are in a node store, over TCP.
+    Seed {
+        torrent: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:0")]
+        tcp: std::net::SocketAddr,
+        /// Peers to dial as well.
+        #[arg(long)]
+        peer: Vec<std::net::SocketAddr>,
+    },
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Make { files, name, output, store, piece_len } => make(files, name, output, store, piece_len),
+        Command::Get { torrent, peer, store } => get(torrent, peer, store).await,
+        Command::Seed { torrent, store, tcp, peer } => seed(torrent, store, tcp, peer).await,
     }
+}
+
+fn client_node(store: &Store) -> Node {
+    Node::start(NodeConfig {
+        store: store.clone(),
+        peer_id: node::random_peer_id(),
+        upload_slots: 8,
+        extensions: vec!["hm_signal".into(), "hm_dht".into()],
+        seed: node::random_u64(),
+    })
+}
+
+async fn get(torrent: PathBuf, peers: Vec<std::net::SocketAddr>, store: PathBuf) -> Result<()> {
+    let meta = Metainfo::parse(&std::fs::read(&torrent)?)?;
+    let ih = meta.info.infohash;
+    let store = Store::open(store)?;
+    store.create(&meta)?;
+    let have = store.load(&ih)?.map(|e| e.have).unwrap_or_default();
+    let node = client_node(&store);
+    let mut events = node.events.subscribe();
+    node.add(meta.clone(), have.clone(), Fetch::Everything).await;
+    if have.all() && have.len() > 0 {
+        println!("complete");
+        return Ok(());
+    }
+    for p in &peers {
+        tcp::connect(&node, ih, *p).await?;
+    }
+    loop {
+        match events.recv().await {
+            Ok(NodeEvent::Complete { infohash }) if infohash == ih => break,
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(e) => bail!("node stopped: {e}"),
+        }
+    }
+    store.save_have(&ih, &Bitfield::full(meta.info.total_pieces() as usize))?;
+    println!("complete");
+    Ok(())
+}
+
+async fn seed(torrent: PathBuf, store: PathBuf, tcp_addr: std::net::SocketAddr, peers: Vec<std::net::SocketAddr>) -> Result<()> {
+    let meta = Metainfo::parse(&std::fs::read(&torrent)?)?;
+    let ih = meta.info.infohash;
+    let store = Store::open(store)?;
+    let entry = store.load(&ih)?.context("torrent is not in the store")?;
+    let node = client_node(&store);
+    node.add(entry.meta, entry.have, Fetch::Everything).await;
+    let addr = tcp::listen(node.clone(), tcp_addr).await?;
+    for p in &peers {
+        tcp::connect(&node, ih, *p).await?;
+    }
+    println!("seeding {} on {addr}", metainfo::hex(&ih));
+    std::future::pending::<()>().await;
+    Ok(())
 }
 
 fn file_name(p: &std::path::Path) -> Result<String> {

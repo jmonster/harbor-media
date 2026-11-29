@@ -3,10 +3,14 @@
  * election (a Web Lock held for the window's lifetime), and serves the
  * worker's probes and range requests when this window owns connections.
  */
-import { OWNER_LOCK } from "./protocol";
+import { type Broadcast, CHANNEL, OWNER_LOCK, type Watch } from "./protocol";
 import { Owner } from "./owner";
 
-export type Started = { owner: () => Owner | undefined };
+export type Started = {
+  owner: () => Owner | undefined;
+  /** Tells the owner (now, and whichever window owns later) to open a swarm. */
+  watch: (watch: Omit<Watch, "type">) => void;
+};
 
 export async function startHarborMedia(urls: { worker: string; storage: string; wasm?: string }): Promise<Started> {
   let owner: Owner | undefined;
@@ -38,5 +42,17 @@ export async function startHarborMedia(urls: { worker: string; storage: string; 
     });
   });
   await elected;
-  return { owner: () => owner };
+  const channel = new BroadcastChannel(CHANNEL);
+  const watched: Watch[] = [];
+  channel.onmessage = (event: MessageEvent<Broadcast>) => {
+    if (event.data.type === "owner-ready") for (const w of watched) channel.postMessage(w);
+  };
+  return {
+    owner: () => owner,
+    watch: (w) => {
+      const msg: Watch = { type: "watch", ...w };
+      watched.push(msg);
+      channel.postMessage(msg);
+    },
+  };
 }

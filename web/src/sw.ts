@@ -51,6 +51,11 @@ async function findOwner(): Promise<Client> {
     owner = found.id;
     return found;
   }
+  // The owner may have announced itself while the probes were out.
+  if (owner) {
+    const client = await worker.clients.get(owner);
+    if (client) return client;
+  }
   const id = await new Promise<string>((resolve, reject) => {
     waiting.push(resolve);
     setTimeout(() => reject(new Error("No window owns connections")), 15000);

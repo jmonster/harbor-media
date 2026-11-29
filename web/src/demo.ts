@@ -6,6 +6,7 @@ const params = new URLSearchParams(location.search);
 const infohash = params.get("t") ?? "";
 const path = params.get("path") ?? "";
 const origin = params.get("origin") ?? location.origin;
+const nodes = (params.get("nodes") ?? "").split(",").filter(Boolean);
 
 const video = document.querySelector("video")!;
 const canvas = document.querySelector("canvas")!;
@@ -14,7 +15,7 @@ const legend = document.querySelector("#legend")!;
 const channel = new BroadcastChannel(CHANNEL);
 
 let sources: (string | null)[] = [];
-const COLORS: Record<string, string> = { web: "#3b82f6", peer: "#22c55e", stored: "#a3a3a3", mixed: "#eab308" };
+const COLORS: Record<string, string> = { web: "#3b82f6", node: "#22c55e", browser: "#a855f7", stored: "#a3a3a3", mixed: "#eab308" };
 const kind = (s: string) => s.split(":")[0];
 const color = (s: string | null) => (s ? COLORS[kind(s)] ?? "#f97316" : "#e5e5e5");
 
@@ -37,7 +38,7 @@ function draw() {
 
 channel.onmessage = (event: MessageEvent<Broadcast>) => {
   const msg = event.data;
-  if (msg.infohash !== infohash) return;
+  if (msg.type === "owner-ready" || msg.infohash !== infohash) return;
   if (msg.type === "state") sources = msg.sources;
   else if (msg.type === "piece") sources[msg.piece] = msg.source;
   draw();
@@ -48,8 +49,8 @@ for (const e of ["loadedmetadata", "seeking", "timeupdate"]) video.addEventListe
 
 let started: Awaited<ReturnType<typeof startHarborMedia>> | undefined;
 (window as any).harborMedia = {
-  sources: () => started?.owner()?.sources(infohash),
-  served: () => started?.owner()?.served,
+  /** Synchronous, for checks: peers, piece sources, served ranges and connections created. */
+  snapshot: () => started?.owner()?.snapshot(infohash),
 };
 
 if (!infohash || !path) {
@@ -57,7 +58,7 @@ if (!infohash || !path) {
 } else {
   status.textContent = "Starting…";
   started = await startHarborMedia({ worker: "/sw.js", storage: "/storage.js" });
-  channel.postMessage({ type: "watch", infohash, origin } satisfies Broadcast);
+  started.watch({ infohash, origin, nodes });
   video.src = `/media/${infohash}/${path.split("/").map(encodeURIComponent).join("/")}`;
   status.textContent = `${path} · ${infohash.slice(0, 16)}…`;
 }
