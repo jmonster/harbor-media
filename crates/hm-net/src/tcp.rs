@@ -31,12 +31,18 @@ pub async fn listen(node: Node, addr: SocketAddr) -> Result<SocketAddr> {
 }
 
 async fn accept(node: Node, mut stream: TcpStream, from: SocketAddr) -> Result<()> {
+    let (infohash, head) = read_handshake(&node, &mut stream).await?;
+    run(node, stream, infohash, from.to_string(), Some(head));
+    Ok(())
+}
+
+/// Reads an incoming handshake and finds the torrent it names.
+pub(crate) async fn read_handshake<S: tokio::io::AsyncRead + Unpin>(node: &Node, stream: &mut S) -> Result<(Hash, Vec<u8>)> {
     let mut head = [0u8; HANDSHAKE_LEN];
     tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head)).await??;
     let hs = Handshake::decode(&head).context("not a BitTorrent handshake")?;
     let Some(infohash) = node.shared.by_short(&hs.infohash) else { bail!("unknown infohash") };
-    run(node, stream, infohash, from.to_string(), Some(head.to_vec()));
-    Ok(())
+    Ok((infohash, head.to_vec()))
 }
 
 /// Dials a peer for `infohash`.
@@ -48,7 +54,16 @@ pub async fn connect(node: &Node, infohash: Hash, addr: SocketAddr) -> Result<()
 
 fn run(node: Node, stream: TcpStream, infohash: Hash, label: String, first: Option<Vec<u8>>) {
     let _ = stream.set_nodelay(true);
-    let (mut read, write) = stream.into_split();
+    let (read, write) = stream.into_split();
+    run_stream(node, read, write, infohash, label, first);
+}
+
+/// Runs one torrent's wire over any byte stream (TCP or uTP).
+pub(crate) fn run_stream<R, W>(node: Node, mut read: R, write: W, infohash: Hash, label: String, first: Option<Vec<u8>>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (id, writer) = node.connect(infohash, label);
     if let Some(first) = first {
         node.data(id, Bytes::from(first));
@@ -66,7 +81,7 @@ fn run(node: Node, stream: TcpStream, infohash: Hash, label: String, first: Opti
     });
 }
 
-async fn write_loop(mut write: tokio::net::tcp::OwnedWriteHalf, mut writer: ConnWriter) {
+async fn write_loop<W: tokio::io::AsyncWrite + Unpin>(mut write: W, mut writer: ConnWriter) {
     while let Some(out) = writer.rx.recv().await {
         match out {
             Out::Data(bytes) => {

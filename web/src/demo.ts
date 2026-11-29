@@ -1,6 +1,7 @@
 /** The demo page: one video played through the service worker, with a map of where each piece came from. */
 import { startHarborMedia } from "./client";
 import init, { getPostRequest, parsePost } from "./wasm/hm_wasm.js";
+import { cacheGet, cacheSet } from "./cache";
 import { type Broadcast, CHANNEL } from "./protocol";
 
 const params = new URLSearchParams(location.search);
@@ -58,22 +59,37 @@ let started: Awaited<ReturnType<typeof startHarborMedia>> | undefined;
 };
 
 type PostFile = { path: string; role: string; mimeType: string; durationMs: number };
-type MediaPost = { identity: string; sequence: number; text: string; infohash: string; info: Uint8Array; files: PostFile[] };
+type MediaPost = { identity: string; authorKey: string; sequence: number; text: string; infohash: string; info: Uint8Array; files: PostFile[] };
 let post: MediaPost | undefined;
+/** Where the post came from: its server, or this browser's cache when no server answers. */
+let resolvedFrom: "server" | "cache" | undefined;
 if (postRef) {
   await init();
   const [identity, sequence] = postRef.split("/");
-  const response = await fetch(`${server}/polycentric.v2.FeedsService/GetPost`, {
-    method: "POST",
-    headers: { "content-type": "application/grpc-web+proto", "x-grpc-web": "1" },
-    body: getPostRequest(identity, Number(sequence)) as Uint8Array<ArrayBuffer>,
-  });
-  post = parsePost(new Uint8Array(await response.arrayBuffer())) as MediaPost;
+  try {
+    const response = await fetch(`${server}/polycentric.v2.FeedsService/GetPost`, {
+      method: "POST",
+      headers: { "content-type": "application/grpc-web+proto", "x-grpc-web": "1" },
+      body: getPostRequest(identity, Number(sequence)) as Uint8Array<ArrayBuffer>,
+    });
+    post = parsePost(new Uint8Array(await response.arrayBuffer())) as MediaPost;
+    resolvedFrom = "server";
+  } catch {
+    post = await cacheGet<MediaPost>(`post:${postRef}`);
+    if (post) resolvedFrom = "cache";
+  }
+}
+if (post && resolvedFrom === "server") {
+  // Kept so the post still resolves when no server answers.
+  await cacheSet(`post:${postRef}`, post).catch((error) => console.error("caching the post", error));
+}
+if (postRef && !post) status.textContent = "This post is unreachable: no server answers and this browser has not seen it.";
+if (post) {
   const file = post.files.find((f) => f.role === "stream") ?? post.files.find((f) => f.role === "original")!;
   infohash = post.infohash;
   path = file.path;
 }
-(window as any).harborMedia.post = () => post && { identity: post.identity, sequence: post.sequence, infohash: post.infohash, files: post.files };
+(window as any).harborMedia.post = () => post && { identity: post.identity, sequence: post.sequence, infohash: post.infohash, files: post.files, authorKey: post.authorKey, resolvedFrom };
 
 if (!infohash || !path) {
   status.textContent = "Open with ?t=<infohash>&path=<file path>, or ?post=<identity>/<sequence>&server=<server>";
@@ -87,6 +103,7 @@ if (!infohash || !path) {
     nodes,
     fetchAll: params.get("fetch") === "all",
     info: post?.info,
+    authorKey: post?.authorKey,
     duration: file?.durationMs ? { path, ms: file.durationMs } : undefined,
   });
   video.src = `/media/${infohash}/${path.split("/").map(encodeURIComponent).join("/")}`;

@@ -63,6 +63,7 @@ start_d1() {
 # Sets NODE_<name>_PID and NODE_<name>_KEY.
 start_node() {
   local name="$1" http="$2" tcp="$3" rtc="$4"; shift 4
+  port_free "$http"
   local dir="$HM_TMP/nodes/$name"
   rm -rf "$dir"; mkdir -p "$dir"
   local clip; clip="$(fixture_video)"
@@ -107,6 +108,7 @@ start_postgres() {
 # start_polycentric <name a|b> <port>
 start_polycentric() {
   local name="$1" port="$2"
+  port_free "$port"
   mkdir -p "$HM_TMP/poly"
   HARBOR_LISTEN="127.0.0.1:$port" HARBOR_DATABASE_URL="postgres://postgres@127.0.0.1:$PG_PORT/polycentric_$name" \
     HARBOR_SERVER_NAME="http://127.0.0.1:$port" HARBOR_ALLOW_HOSTS="http://127.0.0.1:$port" \
@@ -121,6 +123,7 @@ start_polycentric() {
 # start_pinning_node <name> <http> <tcp> <rtc> <polycentric port> [hm-node args]: an empty node pinning from its server.
 start_pinning_node() {
   local name="$1" http="$2" tcp="$3" rtc="$4" poly="$5"; shift 5
+  port_free "$http"
   local dir="$HM_TMP/nodes/$name" db; db="harbor_media_$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
   rm -rf "$dir"; mkdir -p "$dir"
   "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$http" --tcp "127.0.0.1:$tcp" --rtc "127.0.0.1:$rtc" \
@@ -131,20 +134,33 @@ start_pinning_node() {
   echo "hm-node $name did not start; see $dir/node.log" >&2; return 1
 }
 
-# D4: Postgres, two Polycentric servers, two pinning nodes; publishes the fixture. Sets POST, INFOHASH.
+# D4/D5: Postgres, two Polycentric servers, two pinning nodes in a private DHT, and a third node
+# serving the page; publishes the fixture. Sets POST, INFOHASH, POLY_PIDS.
 start_d4() {
   local base="$1"
   start_postgres
-  start_polycentric a $((base + 1)); start_polycentric b $((base + 2))
-  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --web "$WEB_OUT"
-  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2))
+  start_polycentric a $((base + 1)); POLY_PIDS="$!"
+  start_polycentric b $((base + 2)); POLY_PIDS="$POLY_PIDS $!"
+  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --web "$WEB_OUT" --dht "127.0.0.1:$((base + 95))" --dht-root
+  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2)) --dht "127.0.0.1:$((base + 96))" --dht-bootstrap "127.0.0.1:$((base + 95))"
+  local dir="$HM_TMP/nodes/C"; rm -rf "$dir"; mkdir -p "$dir"
+  "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$((base + 83))" --tcp "127.0.0.1:$((base + 97))" --rtc "127.0.0.1:$((base + 98))" \
+    --web "$WEB_OUT" --dht "127.0.0.1:$((base + 99))" --dht-bootstrap "127.0.0.1:$((base + 95))" > "$dir/node.log" 2>&1 &
+  PIDS+=("$!")
   local pub="$HM_TMP/publisher"; rm -rf "$pub"; mkdir -p "$pub"
   "$POLY_BIN/polycentric-identity" --dir "$pub/identity" create >/dev/null
   "$BIN/hm" publish "$(fixture_video)" --text "A test clip" --identity "$pub/identity" --polycentric-identity "$POLY_BIN/polycentric-identity" \
     --server "http://127.0.0.1:$((base + 1)),http://127.0.0.1:$((base + 81))" --server "http://127.0.0.1:$((base + 2)),http://127.0.0.1:$((base + 82))" \
-    --store "$pub/store" | tee "$pub/publish.out"
+    --store "$pub/store" --dht-bootstrap "127.0.0.1:$((base + 95))" | tee "$pub/publish.out"
   POST="$(sed -n 's/^post \([0-9a-f]*\) 2 \([0-9]*\)$/\1\/\2/p' "$pub/publish.out")"
   INFOHASH="$(sed -n 's/^Published \([0-9a-f]\{64\}\)$/\1/p' "$pub/publish.out")"
+}
+
+# Fails when something already answers on a port a check is about to use.
+port_free() {
+  if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$1/"; then
+    echo "port $1 already answers: stop the process holding it (lsof -nP -iTCP:$1)" >&2; return 1
+  fi
 }
 
 PIDS=()
@@ -179,6 +195,8 @@ case "${1:-}" in
         build_polycentric
         start_d4 8000
         echo "D4: open http://127.0.0.1:8081/?post=$POST&server=http://127.0.0.1:8001"
+        echo "D5: open http://127.0.0.1:8083/?post=$POST&server=http://127.0.0.1:8001&origin=http://127.0.0.1:8081 once, then stop"
+        echo "    the Polycentric servers (kill $POLY_PIDS) and open http://127.0.0.1:8083/?post=$POST&server=http://127.0.0.1:8001"
         wait ;;
       d3)
         start_node A 8080 6881 6882 --web "$WEB_OUT"
@@ -216,6 +234,19 @@ case "${1:-}" in
           echo "index $db: $row"
         done
         HM_BASE="http://127.0.0.1:18081" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_INFOHASH="$INFOHASH" playwright tests/d4.spec.ts "${@:3}" ;;
+      d5)
+        build_polycentric
+        projects=(chromium webkit)
+        [[ "${3:-}" == --project=* ]] && projects=("${3#--project=}") && set -- "${@:1:2}" "${@:4}"
+        for project in "${projects[@]}"; do
+          start_d4 18000
+          grep -q "^dht [0-9a-f]* seq 1$" "$HM_TMP/publisher/publish.out"
+          HM_BASE="http://127.0.0.1:18083" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_MEDIA="http://127.0.0.1:18081" \
+            HM_INFOHASH="$INFOHASH" HM_POLYCENTRIC_PIDS="$POLY_PIDS" playwright tests/d5.spec.ts --project="$project" "${@:3}"
+          for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+          wait 2>/dev/null || true
+          PIDS=()
+        done ;;
       d3)
         for project in chromium webkit; do
           start_node A 18080 16881 16882 --web "$WEB_OUT"

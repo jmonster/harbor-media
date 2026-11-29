@@ -1,5 +1,6 @@
 //! `hm-node`: seeds Harbor media beside a Polycentric server.
 
+mod dht_ext;
 mod http;
 mod pin;
 mod signal;
@@ -55,6 +56,18 @@ pub struct Args {
     /// Bytes of media pinned per identity.
     #[arg(long, default_value_t = 50 << 30)]
     quota: u64,
+    /// Join the mainline DHT on this UDP address.
+    #[arg(long)]
+    dht: Option<std::net::SocketAddrV4>,
+    /// DHT bootstrap nodes (default: the public ones).
+    #[arg(long)]
+    dht_bootstrap: Vec<String>,
+    /// Start a private DHT (the first node others bootstrap from).
+    #[arg(long)]
+    dht_root: bool,
+    /// Also accept and dial peers over uTP on the TCP port number.
+    #[arg(long, default_value_t = true)]
+    utp: bool,
     /// Peers unchoked at once per torrent.
     #[arg(long, default_value_t = 16)]
     upload_slots: usize,
@@ -77,18 +90,23 @@ async fn main() -> Result<()> {
     });
     let torrents = node.load_store(Fetch::Everything).await?;
     signal::spawn(node.clone());
+    let db = match &args.database {
+        Some(url) => Some(pin::connect(url).await?),
+        None => None,
+    };
     if let Some(polycentric) = &args.polycentric {
-        let database = args.database.as_deref().ok_or_else(|| anyhow::anyhow!("--polycentric needs --database"))?;
-        pin::Pinner {
-            node: node.clone(),
-            polycentric: polycentric.trim_end_matches('/').to_owned(),
-            quota: args.quota,
-            db: pin::connect(database).await?,
-            http: reqwest::Client::new(),
-        }
-        .spawn();
+        let db = db.clone().ok_or_else(|| anyhow::anyhow!("--polycentric needs --database"))?;
+        pin::Pinner { node: node.clone(), polycentric: polycentric.trim_end_matches('/').to_owned(), quota: args.quota, db, http: reqwest::Client::new() }.spawn();
     }
     let tcp_addr = tcp::listen(node.clone(), args.tcp).await?;
+    if args.utp {
+        hm_net::utp::Utp::listen(node.clone(), tcp_addr).await?;
+    }
+    if let Some(bind) = args.dht {
+        let bootstrap: Option<&[String]> = if args.dht_root { Some(&[]) } else if args.dht_bootstrap.is_empty() { None } else { Some(&args.dht_bootstrap) };
+        let dht = hm_net::dht::Dht::start(bind, bootstrap, true)?;
+        dht_ext::spawn(node.clone(), dht, tcp_addr, db.clone());
+    }
     let listener = if args.no_rtc {
         None
     } else {

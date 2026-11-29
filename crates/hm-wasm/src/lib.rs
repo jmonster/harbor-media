@@ -20,6 +20,27 @@ fn source(s: Source) -> JsValue {
     }
 }
 
+/// Verifies an author's BEP 44 list (salt `harbor-media`, value = their
+/// newest infohashes as one byte string) and returns the infohashes as hex.
+#[wasm_bindgen(js_name = verifyAuthorList)]
+pub fn verify_author_list(key: &[u8], seq: f64, value: &[u8], signature: &[u8]) -> Result<Array, JsError> {
+    let key: [u8; 32] = key.try_into().map_err(|_| JsError::new("key must be 32 bytes"))?;
+    let signature: [u8; 64] = signature.try_into().map_err(|_| JsError::new("signature must be 64 bytes"))?;
+    let mut v = hm_core::bencode::Encoder::new();
+    v.bytes(value);
+    let message = hm_core::sign::bep44_message(b"harbor-media", seq as i64, &v.finish());
+    if !hm_core::sign::verify(&key, &message, &signature) || value.len() % 32 != 0 {
+        return Err(JsError::new("the author's list does not verify"));
+    }
+    Ok(value.chunks(32).map(|c| JsValue::from_str(&metainfo::hex(c))).collect())
+}
+
+/// The infohash of an info dictionary (checks a dictionary a peer sent).
+#[wasm_bindgen(js_name = infohashOf)]
+pub fn infohash_of(info: &[u8]) -> Result<String, JsError> {
+    Ok(metainfo::hex(&Info::parse(info)?.infohash))
+}
+
 /// A gRPC-web `FeedsService/GetPost` request body.
 #[wasm_bindgen(js_name = getPostRequest)]
 pub fn get_post_request(identity: &str, sequence: f64) -> Vec<u8> {
@@ -37,6 +58,7 @@ pub fn parse_post(body: &[u8]) -> Result<JsValue, JsError> {
     let info = Info::parse(&post.media.info)?;
     let o = Object::new();
     set(&o, "identity", post.identity.clone());
+    set(&o, "authorKey", metainfo::hex(&post.author_key));
     set(&o, "sequence", post.sequence as f64);
     set(&o, "text", post.text.clone());
     set(&o, "infohash", metainfo::hex(&info.infohash));

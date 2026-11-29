@@ -1,12 +1,12 @@
 /** Bencoding for extension messages: byte strings decode to Uint8Array, dictionary keys to strings. */
-export type BValue = number | Uint8Array | BValue[] | { [key: string]: BValue };
+export type BValue = number | string | Uint8Array | BValue[] | { [key: string]: BValue };
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-export function bencode(value: BValue | string): Uint8Array {
+export function bencode(value: BValue): Uint8Array {
   const parts: Uint8Array[] = [];
-  const put = (v: BValue | string) => {
+  const put = (v: BValue) => {
     if (typeof v === "number") parts.push(enc.encode(`i${Math.trunc(v)}e`));
     else if (typeof v === "string") put(enc.encode(v));
     else if (v instanceof Uint8Array) {

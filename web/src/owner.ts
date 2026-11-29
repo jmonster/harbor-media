@@ -3,7 +3,8 @@
  * core, holds every connection, and answers the service worker's range
  * requests with verified bytes from OPFS.
  */
-import init, { Swarm } from "./wasm/hm_wasm.js";
+import init, { Swarm, verifyAuthorList } from "./wasm/hm_wasm.js";
+import { cacheGet, cacheSet } from "./cache";
 import { type Broadcast, CHANNEL, type PeerView, type RangeControl, type RangeOpen, type RangeReply, mimeFor } from "./protocol";
 import type { StorageReply, StorageRequest } from "./storage";
 import { type Contact, DirectSession } from "./rtc-direct";
@@ -30,6 +31,9 @@ type Ctx = {
   nodes: Set<string>;
   /** Browser peer ids (hex) this swarm has a channel to or is opening one to. */
   browserPeers: Set<string>;
+  /** The author's BEP 44 list, as a node returned it and this browser verified it. */
+  authorList?: { seq: number; infohashes: string[] };
+  authorListError?: string;
 };
 
 /** At most this many peers per swarm. */
@@ -84,6 +88,10 @@ export class Owner {
   private nodeOrigins = new Map<string, string[]>();
   private infos = new Map<string, Uint8Array>();
   private durations = new Map<string, { path: string; ms: number }>();
+  private authors = new Map<string, string>();
+  /** Native nodes this browser reached, kept across visits: they work with every server gone. */
+  private contacts = new Map<string, Contact>();
+  private contactsLoaded: Promise<void>;
   private sessions = new Map<string, Promise<DirectSession>>();
   /** RTCPeerConnections this page created. */
   connectionsCreated = 0;
@@ -107,6 +115,12 @@ export class Owner {
       resolve?.(event.data);
     };
     this.channel.onmessage = (event: MessageEvent<Broadcast>) => this.onBroadcast(event.data);
+    this.contactsLoaded = cacheGet<Contact[]>("contacts").then(
+      (list) => {
+        for (const c of list ?? []) this.contacts.set(c.key, c);
+      },
+      () => undefined,
+    );
     this.channel.postMessage({ type: "owner-ready" } satisfies Broadcast);
     setInterval(() => {
       for (const pending of this.swarms.values())
@@ -142,6 +156,7 @@ export class Owner {
       if (msg.nodes) this.nodeOrigins.set(msg.infohash, msg.nodes);
       if (msg.info) this.infos.set(msg.infohash, msg.info);
       if (msg.duration) this.durations.set(msg.infohash, msg.duration);
+      if (msg.authorKey) this.authors.set(msg.infohash, msg.authorKey);
       this.swarm(msg.infohash).then((ctx) => {
         // A range request may have opened the swarm before this message arrived.
         if (known) for (const origin of msg.nodes ?? []) this.discoverNode(ctx, origin);
@@ -217,6 +232,9 @@ export class Owner {
     for (let i = 0; i < urls.length; i++) swarm.addWebSeed(now());
     this.pump(ctx);
     for (const nodeOrigin of [origin, ...(this.nodeOrigins.get(infohash) ?? [])]) this.discoverNode(ctx, nodeOrigin);
+    // Cached nodes: reachable over WebRTC Direct even when every server is down.
+    await this.contactsLoaded;
+    for (const contact of this.contacts.values()) this.joinNode(ctx, contact);
     return ctx;
   }
 
@@ -249,6 +267,10 @@ export class Owner {
       const session = await this.session(contact, label);
       const channel = await session.channel(label);
       this.stunNodes.set(contact.key, contact);
+      if (!this.contacts.has(contact.key) || JSON.stringify(this.contacts.get(contact.key)) !== JSON.stringify(contact)) {
+        this.contacts.set(contact.key, contact);
+        cacheSet("contacts", [...this.contacts.values()]).catch(() => undefined);
+      }
       const close = this.wire(ctx, channel, `node:${contact.key.slice(0, 8)}`, true, () => ctx.nodes.delete(contact.key));
       session.lost.then(close);
     } catch (error) {
@@ -314,6 +336,18 @@ export class Owner {
       const link = this.offers.get(msg.id as number);
       this.offers.delete(msg.id as number);
       link?.pc.setRemoteDescription({ type: "answer", sdp: text(msg.sdp) }).catch((e) => console.debug("answer", e));
+    }
+  }
+
+  /** A node's `hm_dht` answer: the author's BEP 44 list, verified here. */
+  private onDht(ctx: Ctx, payload: Uint8Array) {
+    try {
+      const msg = bdecode(payload) as { [key: string]: BValue };
+      if (text(msg.t) !== "item" || msg.seq === undefined) return;
+      const infohashes = verifyAuthorList(msg.k as Uint8Array, msg.seq as number, msg.v as Uint8Array, msg.sig as Uint8Array) as string[];
+      ctx.authorList = { seq: msg.seq as number, infohashes };
+    } catch (error) {
+      ctx.authorListError = String((error as Error).message ?? error);
     }
   }
 
@@ -466,7 +500,17 @@ export class Owner {
       }
       case "extension":
         if (ev.name === "hm_signal" && ctx.labels.get(ev.peer)?.startsWith("node:")) this.onSignal(ctx, ev.peer, ev.payload);
+        if (ev.name === "hm_dht" && ctx.labels.get(ev.peer)?.startsWith("node:")) this.onDht(ctx, ev.payload);
         break;
+      case "peerReady": {
+        // Ask the first node that speaks hm_dht for the author's list.
+        const author = this.authors.get(ctx.infohash);
+        if (author && !ctx.authorList && (ev.extensions as string[]).includes("hm_dht") && ctx.labels.get(ev.peer)?.startsWith("node:")) {
+          const k = Uint8Array.from(author.match(/../g)!.map((b) => Number.parseInt(b, 16)));
+          ctx.swarm.sendExtension(now(), ev.peer, "hm_dht", bencode({ t: "get", k }));
+        }
+        break;
+      }
       case "hashFailed":
         console.warn(`piece ${ev.piece} from ${ev.source} failed verification`);
         break;
@@ -580,7 +624,14 @@ export class Owner {
     const ctx = this.open_.get(infohash);
     if (!ctx) return undefined;
     const peers: PeerView[] = (ctx.swarm.peerStats() as any[]).map((p) => ({ id: p.id, label: ctx.labels.get(p.id) ?? `peer:${p.id}`, downloaded: p.downloaded, uploaded: p.uploaded, pieces: p.pieces }));
-    return { peers, sources: ctx.sources.slice(), served: { ranges: this.served.ranges.slice(), bytes: this.served.bytes }, connections: this.connectionsCreated };
+    return {
+      peers,
+      sources: ctx.sources.slice(),
+      served: { ranges: this.served.ranges.slice(), bytes: this.served.bytes },
+      connections: this.connectionsCreated,
+      authorList: ctx.authorList,
+      authorListError: ctx.authorListError,
+    };
   }
 
   publishState(ctx: Ctx) {

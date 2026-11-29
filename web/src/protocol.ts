@@ -22,6 +22,8 @@ export type Broadcast =
       fetchAll?: boolean;
       /** The info dictionary from a signed post: the swarm opens from it when no `.torrent` is reachable. */
       info?: Uint8Array;
+      /** The post author's Ed25519 key (hex): the owner checks their BEP 44 list through a node. */
+      authorKey?: string;
       /** Duration of a file, from the post, so deadlines are right before the player knows it. */
       duration?: { path: string; ms: number };
     }

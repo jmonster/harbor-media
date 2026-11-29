@@ -82,6 +82,25 @@ def main() -> None:
         seeder.kill()
         seeder.wait()
 
+    # hm seeds, libtorrent downloads over uTP only (BEP 29).
+    seeder = subprocess.Popen([HM, "seed", torrent, "--store", SCRATCH / "hm-seed", "--tcp", "127.0.0.1:0"], stdout=subprocess.PIPE, text=True)
+    try:
+        port = int(seeder.stdout.readline().rsplit(":", 1)[1])
+        ses = session(0)
+        ses.apply_settings({"enable_outgoing_utp": True, "enable_outgoing_tcp": False})
+        params = lt.add_torrent_params()
+        params.ti, params.save_path = info, str(SCRATCH / "lt-utp")
+        handle = ses.add_torrent(params)
+        handle.connect_peer(("127.0.0.1", port))
+        start = time.monotonic()
+        wait_finished(ses, handle)
+        print(f"libtorrent downloaded from hm over uTP in {time.monotonic() - start:.2f} s")
+        for f in src:
+            same(f, SCRATCH / "lt-utp" / "show" / f.name)
+    finally:
+        seeder.kill()
+        seeder.wait()
+
     # libtorrent seeds, hm downloads.
     ses = session(0)
     params = lt.add_torrent_params()
@@ -99,7 +118,15 @@ def main() -> None:
     print(f"hm downloaded from libtorrent in {time.monotonic() - start:.2f} s")
     for f in src:
         same(f, SCRATCH / "hm-get" / ih / "files" / "show" / f.name)
-    print("byte-identical in both directions")
+    ses.apply_settings({"enable_incoming_utp": True})
+    start = time.monotonic()
+    out = subprocess.run([HM, "get", torrent, "--utp", "--peer", f"127.0.0.1:{port}", "--store", SCRATCH / "hm-get-utp"], capture_output=True, text=True, timeout=DEADLINE)
+    if out.returncode != 0 or out.stdout.strip() != "complete":
+        raise SystemExit(f"hm get over uTP failed: {out.stdout} {out.stderr}")
+    print(f"hm downloaded from libtorrent over uTP in {time.monotonic() - start:.2f} s")
+    for f in src:
+        same(f, SCRATCH / "hm-get-utp" / ih / "files" / "show" / f.name)
+    print("byte-identical in both directions, over TCP and uTP")
     shutil.rmtree(SCRATCH)
 
 

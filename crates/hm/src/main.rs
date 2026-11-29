@@ -45,6 +45,9 @@ enum Command {
         /// Peers to dial over TCP.
         #[arg(long, required = true)]
         peer: Vec<std::net::SocketAddr>,
+        /// Dial them over uTP instead.
+        #[arg(long)]
+        utp: bool,
         /// Node store the download lands in (`<store>/<infohash>/files/...`).
         #[arg(long)]
         store: PathBuf,
@@ -72,6 +75,9 @@ enum Command {
         /// The publisher's node store (the torrent and its files land here).
         #[arg(long)]
         store: PathBuf,
+        /// DHT bootstrap nodes for the author's BEP 44 list (default: the public ones).
+        #[arg(long)]
+        dht_bootstrap: Vec<String>,
     },
     /// Seed a torrent whose complete files are in a node store, over TCP.
     Seed {
@@ -90,10 +96,10 @@ enum Command {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Make { files, name, output, store, piece_len } => make(files, name, output, store, piece_len),
-        Command::Get { torrent, peer, store } => get(torrent, peer, store).await,
+        Command::Get { torrent, peer, store, utp } => get(torrent, peer, store, utp).await,
         Command::Seed { torrent, store, tcp, peer } => seed(torrent, store, tcp, peer).await,
-        Command::Publish { files, name, text, identity, polycentric_identity, server, store } => {
-            publish(files, name, text, identity, polycentric_identity, server, store).await
+        Command::Publish { files, name, text, identity, polycentric_identity, server, store, dht_bootstrap } => {
+            publish(files, name, text, identity, polycentric_identity, server, store, dht_bootstrap).await
         }
     }
 }
@@ -108,7 +114,7 @@ fn client_node(store: &Store) -> Node {
     })
 }
 
-async fn get(torrent: PathBuf, peers: Vec<std::net::SocketAddr>, store: PathBuf) -> Result<()> {
+async fn get(torrent: PathBuf, peers: Vec<std::net::SocketAddr>, store: PathBuf, utp: bool) -> Result<()> {
     let meta = Metainfo::parse(&std::fs::read(&torrent)?)?;
     let ih = meta.info.infohash;
     let store = Store::open(store)?;
@@ -121,8 +127,12 @@ async fn get(torrent: PathBuf, peers: Vec<std::net::SocketAddr>, store: PathBuf)
         println!("complete");
         return Ok(());
     }
+    let utp = if utp { Some(hm_net::utp::Utp::listen(node.clone(), "0.0.0.0:0".parse()?).await?) } else { None };
     for p in &peers {
-        tcp::connect(&node, ih, *p).await?;
+        match &utp {
+            Some(u) => u.connect(&node, ih, *p).await?,
+            None => tcp::connect(&node, ih, *p).await?,
+        }
     }
     loop {
         match events.recv().await {
@@ -144,6 +154,8 @@ async fn seed(torrent: PathBuf, store: PathBuf, tcp_addr: std::net::SocketAddr, 
     let node = client_node(&store);
     node.add(entry.meta, entry.have, Fetch::Everything).await;
     let addr = tcp::listen(node.clone(), tcp_addr).await?;
+    // uTP on the same port number.
+    hm_net::utp::Utp::listen(node.clone(), addr).await?;
     for p in &peers {
         tcp::connect(&node, ih, *p).await?;
     }
@@ -275,6 +287,7 @@ async fn publish(
     tool: PathBuf,
     servers: Vec<String>,
     store: PathBuf,
+    dht_bootstrap: Vec<String>,
 ) -> Result<()> {
     let meta = make_torrent(&files, name, Some(store.clone()), None)?;
     let ih = meta.info.infohash;
@@ -321,6 +334,21 @@ async fn publish(
         .collect();
     for (polycentric, _) in &servers {
         run(&["publish".as_ref(), polycentric.as_ref()])?;
+    }
+    // The author's newest media in the DHT (BEP 44, signed with the post's key),
+    // so it resolves with every server gone.
+    let seed: [u8; 32] = metainfo::parse_hex(&run(&["private-key".as_ref()])?).context("private key")?;
+    let dht = hm_net::dht::Dht::start("0.0.0.0:0".parse()?, (!dht_bootstrap.is_empty()).then_some(&dht_bootstrap[..]), false)?;
+    if dht.bootstrapped().await {
+        let key = hm_core::sign::public_key(&seed);
+        let previous = dht.get(&key).await;
+        let value = hm_net::dht::with_newest(&previous.as_ref().map(|i| hm_net::dht::infohashes(&i.value)).unwrap_or_default(), ih);
+        let seq = previous.map_or(1, |i| i.seq + 1);
+        let signature = hm_core::sign::sign(&seed, &hm_net::dht::Item::signable(seq, &value));
+        dht.put(&hm_net::dht::Item { key, seq, value, signature }).await?;
+        println!("dht {} seq {seq}", metainfo::hex(&key));
+    } else {
+        eprintln!("the DHT is unreachable; the author's list was not published");
     }
     // Seed to each server's node: once it pins the post, dial it over TCP.
     let store = Store::open(store)?;
