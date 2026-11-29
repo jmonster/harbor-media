@@ -7,6 +7,10 @@ import init, { Swarm } from "./wasm/hm_wasm.js";
 import { type Broadcast, CHANNEL, type PeerView, type RangeControl, type RangeOpen, type RangeReply, mimeFor } from "./protocol";
 import type { StorageReply, StorageRequest } from "./storage";
 import { type Contact, DirectSession } from "./rtc-direct";
+import { type BValue, bdecode, bencode, hex, text } from "./bencode";
+
+/** A WebRTC session with another browser, shared by every torrent the two hold. */
+type BrowserLink = { pc: RTCPeerConnection; peer: string; ended: Promise<void>; end: () => void };
 
 type FileInfo = { path: string; length: number; firstPiece: number; pieces: number };
 type Ctx = {
@@ -24,6 +28,8 @@ type Ctx = {
   labels: Map<number, string>;
   /** Node keys this swarm has a channel to or is opening one to. */
   nodes: Set<string>;
+  /** Browser peer ids (hex) this swarm has a channel to or is opening one to. */
+  browserPeers: Set<string>;
 };
 
 /** At most this many peers per swarm. */
@@ -47,6 +53,23 @@ function randomPeerId(): Uint8Array {
   return id;
 }
 
+/** Resolves once ICE gathering finished (offers and answers carry their candidates). */
+function gathered(pc: RTCPeerConnection): Promise<void> {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, 5000);
+    function done() {
+      clearTimeout(timer);
+      pc.removeEventListener("icegatheringstatechange", changed);
+      resolve();
+    }
+    function changed() {
+      if (pc.iceGatheringState === "complete") done();
+    }
+    pc.addEventListener("icegatheringstatechange", changed);
+  });
+}
+
 function encodePath(path: string) {
   return path.split("/").map(encodeURIComponent).join("/");
 }
@@ -62,6 +85,12 @@ export class Owner {
   private sessions = new Map<string, Promise<DirectSession>>();
   /** RTCPeerConnections this page created. */
   connectionsCreated = 0;
+  /** Sessions with other browsers, by their peer id (hex). */
+  private browsers = new Map<string, BrowserLink>();
+  private offers = new Map<number, BrowserLink>();
+  private nextOffer = 1;
+  /** Nodes this page reached: they answer STUN, so browsers need no third-party STUN server. */
+  private stunNodes = new Map<string, Contact>();
   private channel = new BroadcastChannel(CHANNEL);
   private nextStream = 1;
   private peerId = randomPeerId();
@@ -112,6 +141,10 @@ export class Owner {
       this.swarm(msg.infohash).then((ctx) => {
         // A range request may have opened the swarm before this message arrived.
         if (known) for (const origin of msg.nodes ?? []) this.discoverNode(ctx, origin);
+        if (msg.fetchAll) {
+          ctx.swarm.setStreaming(false);
+          this.pump(ctx);
+        }
         this.publishState(ctx);
       }, () => undefined);
     } else if (msg.type === "playhead") {
@@ -167,6 +200,7 @@ export class Owner {
       channels: new Map(),
       labels: new Map(),
       nodes: new Set(),
+      browserPeers: new Set(),
     };
     for (let i = 0; i < urls.length; i++) swarm.addWebSeed(now());
     this.pump(ctx);
@@ -202,7 +236,9 @@ export class Owner {
       const label = `bt:${ctx.infohash}`;
       const session = await this.session(contact, label);
       const channel = await session.channel(label);
-      this.wire(ctx, channel, `node:${contact.key.slice(0, 8)}`, () => ctx.nodes.delete(contact.key));
+      this.stunNodes.set(contact.key, contact);
+      const close = this.wire(ctx, channel, `node:${contact.key.slice(0, 8)}`, true, () => ctx.nodes.delete(contact.key));
+      session.lost.then(close);
     } catch (error) {
       ctx.nodes.delete(contact.key);
       console.debug("node session", contact.key.slice(0, 8), error);
@@ -210,8 +246,10 @@ export class Owner {
   }
 
   /** Runs one wire session on a data channel. */
-  private wire(ctx: Ctx, channel: RTCDataChannel, label: string, onClose: () => void) {
-    const peer = ctx.swarm.addPeer(now());
+  /** Runs a wire session on `channel`; the returned function ends it. A closed
+   * RTCPeerConnection fires no `close` on its channels, so session loss calls it too. */
+  private wire(ctx: Ctx, channel: RTCDataChannel, label: string, server: boolean, onClose: () => void): () => void {
+    const peer = ctx.swarm.addPeer(now(), server);
     ctx.channels.set(peer, channel);
     ctx.labels.set(peer, label);
     channel.bufferedAmountLowThreshold = BUFFER_LOW;
@@ -223,14 +261,128 @@ export class Owner {
       ctx.swarm.setPeerBlocked(now(), peer, false);
       this.pump(ctx);
     };
-    channel.onclose = () => {
-      if (!ctx.channels.has(peer)) return;
+    const closed = () => {
+      if (ctx.channels.get(peer) !== channel) return;
       ctx.channels.delete(peer);
       onClose();
       ctx.swarm.peerClosed(now(), peer);
       this.pump(ctx);
     };
+    channel.onclose = closed;
     this.pump(ctx);
+    return closed;
+  }
+
+  /** STUN through up to two nodes this page already uses. */
+  private get iceServers(): RTCIceServer[] {
+    return [...this.stunNodes.values()].slice(0, 2).map((c) => ({ urls: c.addresses.map((a) => `stun:${a}`) }));
+  }
+
+  private get myPeer() {
+    return hex(this.peerId);
+  }
+
+  /** `hm_signal` from a node: introductions, and offers or answers relayed from other browsers. */
+  private onSignal(ctx: Ctx, nodePeer: number, payload: Uint8Array) {
+    let msg: { [key: string]: BValue };
+    try {
+      msg = bdecode(payload) as { [key: string]: BValue };
+    } catch {
+      return;
+    }
+    const kind = text(msg.t);
+    if (kind === "peers") {
+      for (const entry of (msg.peers as { [key: string]: BValue }[]) ?? []) {
+        const peer = hex(entry.id as Uint8Array);
+        if (peer !== this.myPeer) this.meetBrowser(ctx, nodePeer, peer, entry.token as number);
+      }
+    } else if (kind === "offer") {
+      this.answerBrowser(ctx, nodePeer, hex(msg.peer as Uint8Array), msg.from as number, msg.id as number, text(msg.sdp));
+    } else if (kind === "answer") {
+      const link = this.offers.get(msg.id as number);
+      this.offers.delete(msg.id as number);
+      link?.pc.setRemoteDescription({ type: "answer", sdp: text(msg.sdp) }).catch((e) => console.debug("answer", e));
+    }
+  }
+
+  private signal(ctx: Ctx, nodePeer: number, msg: { [key: string]: BValue | string }) {
+    ctx.swarm.sendExtension(now(), nodePeer, "hm_signal", bencode(msg as BValue));
+    this.pump(ctx);
+  }
+
+  private wireBrowser(ctx: Ctx, channel: RTCDataChannel, peer: string) {
+    ctx.browserPeers.add(peer);
+    const close = this.wire(ctx, channel, `browser:${peer.slice(-8)}`, false, () => ctx.browserPeers.delete(peer));
+    this.browsers.get(peer)?.ended.then(close);
+  }
+
+  /** Joins an introduced browser: a new channel on an existing session, else an offer through the node. */
+  private async meetBrowser(ctx: Ctx, nodePeer: number, peer: string, token: number) {
+    if (ctx.browserPeers.has(peer) || ctx.channels.size >= MAX_PEERS) return;
+    const label = `bt:${ctx.infohash}`;
+    const existing = this.browsers.get(peer);
+    if (existing && existing.pc.connectionState === "connected") {
+      const channel = existing.pc.createDataChannel(label);
+      channel.binaryType = "arraybuffer";
+      ctx.browserPeers.add(peer);
+      channel.addEventListener("open", () => this.wireBrowser(ctx, channel, peer), { once: true });
+      return;
+    }
+    if (existing || this.connectionsCreated >= MAX_CONNECTIONS) return;
+    this.connectionsCreated++;
+    const link = this.trackBrowser(new RTCPeerConnection({ iceServers: this.iceServers }), peer);
+    const pc = link.pc;
+    const channel = pc.createDataChannel(label);
+    channel.binaryType = "arraybuffer";
+    ctx.browserPeers.add(peer);
+    channel.addEventListener("open", () => this.wireBrowser(ctx, channel, peer), { once: true });
+    const id = this.nextOffer++;
+    this.offers.set(id, link);
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc);
+    this.signal(ctx, nodePeer, { t: "offer", to: token, id, sdp: pc.localDescription!.sdp });
+  }
+
+  private async answerBrowser(ctx: Ctx, nodePeer: number, peer: string, from: number, id: number, sdp: string) {
+    if (this.browsers.has(peer) || this.connectionsCreated >= MAX_CONNECTIONS) return;
+    this.connectionsCreated++;
+    const { pc } = this.trackBrowser(new RTCPeerConnection({ iceServers: this.iceServers }), peer);
+    await pc.setRemoteDescription({ type: "offer", sdp });
+    await pc.setLocalDescription(await pc.createAnswer());
+    await gathered(pc);
+    this.signal(ctx, nodePeer, { t: "answer", to: from, id, sdp: pc.localDescription!.sdp });
+  }
+
+  /** Routes the channels another browser opens to the swarm each one names. */
+  private trackBrowser(pc: RTCPeerConnection, peer: string): BrowserLink {
+    let resolveEnded!: () => void;
+    const link: BrowserLink = { pc, peer, ended: new Promise<void>((r) => (resolveEnded = r)), end: () => undefined };
+    this.browsers.set(link.peer, link);
+    link.pc.ondatachannel = (event) => {
+      const channel = event.channel;
+      channel.binaryType = "arraybuffer";
+      const ctx = this.open_.get(channel.label.startsWith("bt:") ? channel.label.slice(3) : "");
+      if (!ctx) return channel.close();
+      const start = () => this.wireBrowser(ctx, channel, link.peer);
+      if (channel.readyState === "open") start();
+      else channel.addEventListener("open", start, { once: true });
+    };
+    const end = () => {
+      if (this.browsers.get(link.peer) !== link) return;
+      this.browsers.delete(link.peer);
+      link.pc.close();
+      resolveEnded();
+      for (const ctx of this.open_.values()) ctx.browserPeers.delete(link.peer);
+    };
+    link.end = end;
+    link.pc.addEventListener("connectionstatechange", () => {
+      if (["failed", "closed", "disconnected"].includes(link.pc.connectionState)) end();
+    });
+    // A session that never connects (an offer nobody answered) is given up.
+    setTimeout(() => {
+      if (link.pc.connectionState !== "connected") end();
+    }, 15000);
+    return link;
   }
 
   private send(ctx: Ctx, peer: number, data: Uint8Array) {
@@ -300,6 +452,9 @@ export class Owner {
         this.scheduleSave(ctx);
         break;
       }
+      case "extension":
+        if (ev.name === "hm_signal" && ctx.labels.get(ev.peer)?.startsWith("node:")) this.onSignal(ctx, ev.peer, ev.payload);
+        break;
       case "hashFailed":
         console.warn(`piece ${ev.piece} from ${ev.source} failed verification`);
         break;

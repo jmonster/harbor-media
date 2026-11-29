@@ -1,4 +1,4 @@
-import { expect, test } from "./fixtures";
+import { expect, test, waitFor } from "./fixtures";
 
 const infohash = process.env.HM_INFOHASH!;
 const path = process.env.HM_PATH!;
@@ -8,7 +8,7 @@ test("plays through the service worker from the web seed, and a seek plays from 
   const video = page.locator("video");
   await expect(video).toHaveAttribute("src", /\/media\//);
   await page.evaluate(() => document.querySelector("video")!.play());
-  await page.waitForFunction(() => {
+  await waitFor(page, () => {
     const v = document.querySelector("video")!;
     return !v.paused && v.currentTime > 1;
   });
@@ -21,7 +21,7 @@ test("plays through the service worker from the web seed, and a seek plays from 
     v.currentTime = Math.floor(v.duration * 0.7);
     return v.currentTime;
   });
-  await page.waitForFunction((t) => {
+  await waitFor(page, (t) => {
     const v = document.querySelector("video")!;
     return !v.seeking && !v.paused && v.currentTime > t + 1;
   }, target);

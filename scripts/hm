@@ -108,6 +108,11 @@ case "${1:-}" in
         echo "D2: open http://127.0.0.1:8080/?t=$INFOHASH&path=$MEDIA_PATH&nodes=http://127.0.0.1:8090"
         echo "    then stop the web seed: kill $NODE_A_PID"
         wait ;;
+      d3)
+        start_node A 8080 6881 6882 --web "$WEB_OUT"
+        echo "D3: open http://127.0.0.1:8080/?t=$INFOHASH&path=$MEDIA_PATH&fetch=all in one browser,"
+        echo "    then http://127.0.0.1:8080/?t=$INFOHASH&path=$MEDIA_PATH in another browser (or a private window); purple pieces came from the first browser"
+        wait ;;
       *) usage ;;
     esac ;;
   check)
@@ -123,6 +128,13 @@ case "${1:-}" in
             HM_NODE_B_KEY="$NODE_B_KEY" HM_WEBSEED_PID="$NODE_A_PID" playwright tests/d2.spec.ts --project="$project" "${@:3}"
           kill "$NODE_A_PID" "$NODE_B_PID" 2>/dev/null || true
           wait "$NODE_A_PID" "$NODE_B_PID" 2>/dev/null || true
+        done ;;
+      d3)
+        for project in chromium webkit; do
+          start_node A 18080 16881 16882 --web "$WEB_OUT"
+          HM_BASE="http://127.0.0.1:18080" HM_INFOHASH="$INFOHASH" HM_PATH="$MEDIA_PATH" playwright tests/d3.spec.ts --project="$project" "${@:3}"
+          kill "$NODE_A_PID" 2>/dev/null || true
+          wait "$NODE_A_PID" 2>/dev/null || true
         done ;;
       *) usage ;;
     esac ;;

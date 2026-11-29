@@ -118,6 +118,8 @@ pub struct Picker {
     /// Head/tail pieces of opened files.
     edges: Vec<u32>,
     critical: Vec<(u64, u32)>,
+    /// Each window piece's deadline.
+    deadlines: HashMap<u32, u64>,
     critical_dirty: bool,
     rng: u64,
     /// A pending block may be duplicated to another peer after this long.
@@ -149,6 +151,7 @@ impl Picker {
             windows: HashMap::new(),
             edges: Vec::new(),
             critical: Vec::new(),
+            deadlines: HashMap::new(),
             critical_dirty: false,
             rng: seed | 1,
             dup_after_ms: 1500,
@@ -394,7 +397,9 @@ impl Picker {
             }
         }
         self.critical.sort_unstable();
-        self.critical.dedup_by_key(|(_, p)| *p);
+        let mut seen = std::collections::HashSet::new();
+        self.critical.retain(|(_, p)| seen.insert(*p));
+        self.deadlines = self.critical.iter().map(|&(d, p)| (p, d)).collect();
     }
 
     /// The deadline of the most urgent missing piece, if any window is open.
@@ -451,10 +456,17 @@ impl Picker {
 
     /// Picks up to `max` blocks to request from peer `key`, which holds
     /// `bits` (or everything, when `seed`). Appends to `out`.
-    pub fn pick(&mut self, key: PeerKey, bits: &Bitfield, seed: bool, max: usize, now: u64, out: &mut Vec<Block>) {
+    ///
+    /// A server peer (`server = Some(horizon)`) is asked only for pieces no
+    /// other peer offers and for deadline pieces due within `horizon` ms, so
+    /// viewers fetch from each other first and popularity does not grow a
+    /// server's upload. Servers are not counted in availability.
+    pub fn pick(&mut self, key: PeerKey, bits: &Bitfield, seed: bool, server: Option<u64>, max: usize, now: u64, out: &mut Vec<Block>) {
         let start = out.len();
         let max = start + max;
         let has = |p: u32| seed || bits.get(p as usize);
+        self.rebuild_critical();
+        let allowed = |s: &Self, p: u32, _deadline: Option<u64>| server.is_none_or(|horizon| s.server_may_serve_built(p, now, horizon));
 
         // 1. Deadline window.
         self.rebuild_critical();
@@ -463,10 +475,7 @@ impl Picker {
                 break;
             }
             let (deadline, p) = self.critical[k];
-            if self.have.get(p as usize) {
-                continue;
-            }
-            if !has(p) {
+            if self.have.get(p as usize) || !has(p) || !allowed(self, p, Some(deadline)) {
                 continue;
             }
             if self.wanted_fresh(p) {
@@ -483,7 +492,7 @@ impl Picker {
                 break;
             }
             let p = self.edges[k];
-            if has(p) && self.wanted_fresh(p) {
+            if has(p) && self.wanted_fresh(p) && allowed(self, p, None) {
                 self.take_block(p, key, now, out, max);
             }
         }
@@ -494,7 +503,7 @@ impl Picker {
                 let mut started: Vec<u32> = self
                     .partial
                     .iter()
-                    .filter(|(p, part)| !part.fully_requested() && has(**p))
+                    .filter(|(p, part)| !part.fully_requested() && has(**p) && allowed(self, **p, None))
                     .map(|(p, _)| *p)
                     .collect();
                 started.sort_unstable_by_key(|p| (self.availability(*p), *p));
@@ -506,9 +515,9 @@ impl Picker {
                 }
             }
             // 4. Rarest first, from a random point in each bucket.
-            if out.len() < max {
-                let first_bucket = if seed { 0 } else { 1 };
-                let buckets = self.starts.len() - 1;
+            if out.len() < max && (server.is_none() || self.seeds == 0) {
+                let first_bucket = if seed || server.is_some() { 0 } else { 1 };
+                let buckets = if server.is_some() { 1 } else { self.starts.len() - 1 };
                 'buckets: for a in first_bucket..buckets {
                     let (lo, hi) = (self.starts[a], self.starts[a + 1]);
                     let size = hi - lo;
@@ -533,7 +542,7 @@ impl Picker {
         // Streaming races only overdue blocks (step 1).
         if out.len() == start && self.fetch == Fetch::Everything {
             if self.active_len() as usize == self.partial.len() {
-                let mut pending: Vec<u32> = self.partial.keys().copied().filter(|&p| has(p)).collect();
+                let mut pending: Vec<u32> = self.partial.keys().copied().filter(|&p| has(p) && allowed(self, p, None)).collect();
                 pending.sort_unstable();
                 for p in pending {
                     if out.len() >= max {
@@ -542,6 +551,22 @@ impl Picker {
                     self.dup_blocks(p, key, now, 0, out, max);
                 }
             }
+        }
+    }
+
+    /// Whether a server (a seeder viewers spare, or a web seed) should supply
+    /// `p` now: a window piece once its deadline is within `horizon` ms, and
+    /// any piece wanted outside the windows only when no viewer offers it.
+    pub fn server_may_serve(&mut self, p: u32, now: u64, horizon: u64) -> bool {
+        self.rebuild_critical();
+        self.server_may_serve_built(p, now, horizon)
+    }
+
+    fn server_may_serve_built(&self, p: u32, now: u64, horizon: u64) -> bool {
+        match self.deadlines.get(&p) {
+            Some(&deadline) if deadline <= now + horizon => true,
+            Some(_) if self.fetch == Fetch::Streaming => false,
+            _ => self.availability(p) == 0,
         }
     }
 
@@ -683,7 +708,7 @@ mod tests {
         p.peer_bitfield(&bits(n, &[0, 1, 2, 3, 4, 5, 7]));
         let all = bits(n, &[0, 1, 2, 3, 4, 5, 6, 7]);
         let mut out = Vec::new();
-        p.pick(0, &all, false, 1, 0, &mut out);
+        p.pick(0, &all, false, None, 1, 0, &mut out);
         assert_eq!(out, vec![Block { piece: 6, block: 0 }]);
     }
 
@@ -695,7 +720,7 @@ mod tests {
         p.set_edges(vec![0, 19]);
         p.set_window(1, Some(Window { start: 10, end: 12, deadline: 100, ms_per_piece: 50 }));
         let mut out = Vec::new();
-        p.pick(0, &Bitfield::new(n), true, 6, 0, &mut out);
+        p.pick(0, &Bitfield::new(n), true, None, 6, 0, &mut out);
         let pieces: Vec<u32> = out.iter().map(|b| b.piece).collect();
         assert_eq!(pieces, vec![10, 10, 11, 11, 0, 0]);
     }
@@ -707,7 +732,7 @@ mod tests {
         p.peer_bitfield(&Bitfield::full(n));
         p.set_window(1, Some(Window { start: 4, end: 6, deadline: 0, ms_per_piece: 10 }));
         let mut out = Vec::new();
-        p.pick(0, &Bitfield::new(n), true, 10, 0, &mut out);
+        p.pick(0, &Bitfield::new(n), true, None, 10, 0, &mut out);
         assert_eq!(out.iter().map(|b| b.piece).collect::<Vec<_>>(), vec![4, 5]);
     }
 
@@ -718,12 +743,12 @@ mod tests {
         p.peer_bitfield(&Bitfield::full(n));
         p.set_window(1, Some(Window { start: 0, end: 1, deadline: 1000, ms_per_piece: 10 }));
         let mut out = Vec::new();
-        p.pick(0, &Bitfield::new(n), true, 4, 0, &mut out);
+        p.pick(0, &Bitfield::new(n), true, None, 4, 0, &mut out);
         assert_eq!(out, vec![Block { piece: 0, block: 0 }]);
         out.clear();
-        p.pick(1, &Bitfield::new(n), true, 4, 100, &mut out);
+        p.pick(1, &Bitfield::new(n), true, None, 4, 100, &mut out);
         assert!(out.is_empty(), "too early to duplicate");
-        p.pick(1, &Bitfield::new(n), true, 4, 1600, &mut out);
+        p.pick(1, &Bitfield::new(n), true, None, 4, 1600, &mut out);
         assert_eq!(out, vec![Block { piece: 0, block: 0 }]);
         let r = p.received(Block { piece: 0, block: 0 }, 1);
         assert_eq!(r, Received { new: true, cancel: Some(0), piece_done: true });
@@ -735,18 +760,33 @@ mod tests {
         let mut p = Picker::new(vec![BLOCK as u32; n], Bitfield::new(n), Fetch::Everything, 3);
         p.peer_bitfield(&Bitfield::full(n));
         let mut out = Vec::new();
-        p.pick(0, &Bitfield::new(n), true, 1, 0, &mut out);
+        p.pick(0, &Bitfield::new(n), true, None, 1, 0, &mut out);
         out.clear();
-        p.pick(1, &Bitfield::new(n), true, 1, 0, &mut out);
+        p.pick(1, &Bitfield::new(n), true, None, 1, 0, &mut out);
         assert_eq!(out.len(), 1, "a fresh piece remains");
         out.clear();
-        p.pick(2, &Bitfield::new(n), true, 4, 0, &mut out);
+        p.pick(2, &Bitfield::new(n), true, None, 4, 0, &mut out);
         assert_eq!(out.len(), 2, "endgame duplicates both pending blocks");
         p.forget_peer(0);
         p.forget_peer(2);
         out.clear();
-        p.pick(3, &Bitfield::new(n), true, 4, 0, &mut out);
+        p.pick(3, &Bitfield::new(n), true, None, 4, 0, &mut out);
         assert_eq!(out.len(), 1, "the released block is fresh again");
+    }
+
+    #[test]
+    fn a_server_is_asked_only_for_what_no_viewer_offers_and_urgent_deadlines() {
+        let n = 8;
+        let mut p = Picker::new(vec![BLOCK as u32; n], Bitfield::new(n), Fetch::Everything, 3);
+        p.peer_bitfield(&bits(n, &[0, 1, 2, 3]));
+        p.set_window(1, Some(Window { start: 2, end: 4, deadline: 10_000, ms_per_piece: 5_000 }));
+        let mut out = Vec::new();
+        p.pick(9, &Bitfield::new(n), true, Some(3000), 100, 0, &mut out);
+        let pieces: std::collections::BTreeSet<u32> = out.iter().map(|b| b.piece).collect();
+        assert_eq!(pieces, [4, 5, 6, 7].into(), "a viewer offers 0-3 and the window is not due yet");
+        out.clear();
+        p.pick(9, &Bitfield::new(n), true, Some(3000), 100, 8_000, &mut out);
+        assert_eq!(out.iter().map(|b| b.piece).collect::<Vec<_>>(), vec![2], "piece 2 is now due within the horizon");
     }
 
     #[test]
@@ -761,7 +801,7 @@ mod tests {
         assert!(!p.claim_whole(1, 9, 0), "already held");
         assert_eq!(p.first_whole(|_, d, _| d.is_none()), Some(0));
         let mut blocks = Vec::new();
-        p.pick(0, &Bitfield::new(n), true, 100, 0, &mut blocks);
+        p.pick(0, &Bitfield::new(n), true, None, 100, 0, &mut blocks);
         assert!(blocks.iter().all(|b| ![2, 3].contains(&b.piece)));
     }
 }

@@ -61,7 +61,7 @@ impl ConnWriter {
 pub enum NodeEvent {
     PieceVerified { infohash: Hash, piece: u32, source: String },
     Complete { infohash: Hash },
-    PeerReady { infohash: Hash, conn: u64, extensions: Vec<String>, peer_id: [u8; 20] },
+    PeerReady { infohash: Hash, conn: u64, label: String, extensions: Vec<String>, peer_id: [u8; 20] },
     Extension { infohash: Hash, conn: u64, name: String, payload: Bytes },
     PeerClosed { infohash: Hash, conn: u64 },
 }
@@ -427,7 +427,8 @@ impl Actor {
                 Event::HttpCancel { .. } => {}
                 Event::PeerReady { peer, extensions, peer_id } => {
                     if let Some(id) = self.conn_of(ih, peer) {
-                        let _ = self.events.send(NodeEvent::PeerReady { infohash: ih, conn: id, extensions, peer_id });
+                        let label = self.conns[&id].conn.label.clone();
+                        let _ = self.events.send(NodeEvent::PeerReady { infohash: ih, conn: id, label, extensions, peer_id });
                     }
                 }
                 Event::Extension { peer, name, payload } => {

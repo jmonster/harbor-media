@@ -58,7 +58,7 @@ if (!infohash || !path) {
 } else {
   status.textContent = "Starting…";
   started = await startHarborMedia({ worker: "/sw.js", storage: "/storage.js" });
-  started.watch({ infohash, origin, nodes });
+  started.watch({ infohash, origin, nodes, fetchAll: params.get("fetch") === "all" });
   video.src = `/media/${infohash}/${path.split("/").map(encodeURIComponent).join("/")}`;
   status.textContent = `${path} · ${infohash.slice(0, 16)}…`;
 }

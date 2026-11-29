@@ -1,4 +1,4 @@
-import { expect, test } from "./fixtures";
+import { expect, test, waitFor } from "./fixtures";
 
 const infohash = process.env.HM_INFOHASH!;
 const path = process.env.HM_PATH!;
@@ -9,14 +9,14 @@ const webSeedPid = Number(process.env.HM_WEBSEED_PID);
 test("killing the web seed doesn't stop playback: pieces keep coming over WebRTC Direct", async ({ page }) => {
   await page.goto(`/?t=${infohash}&path=${encodeURIComponent(path)}&nodes=${encodeURIComponent(nodeB)}`);
   // Both native nodes joined over WebRTC Direct: the web seed's own node, and node B.
-  await page.waitForFunction(() => ((window as any).harborMedia.snapshot()?.peers ?? []).length >= 2);
+  await waitFor(page, () => ((window as any).harborMedia.snapshot()?.peers ?? []).length >= 2);
 
   // Kill the server holding the web seed (and its node); the page is already loaded.
   process.kill(webSeedPid, "SIGKILL");
   const before: (string | null)[] = await page.evaluate(() => (window as any).harborMedia.snapshot().sources);
 
   await page.evaluate(() => document.querySelector("video")!.play());
-  await page.waitForFunction(() => {
+  await waitFor(page, () => {
     const v = document.querySelector("video")!;
     return !v.paused && v.currentTime > 1;
   });
@@ -25,7 +25,7 @@ test("killing the web seed doesn't stop playback: pieces keep coming over WebRTC
     v.currentTime = Math.floor(v.duration * 0.7);
     return v.currentTime;
   });
-  await page.waitForFunction((t) => {
+  await waitFor(page, (t) => {
     const v = document.querySelector("video")!;
     return !v.seeking && !v.paused && v.currentTime > t + 2;
   }, target);

@@ -146,9 +146,11 @@ impl Swarm {
         self.t.tick(now as u64);
     }
 
+    /// `server`: a seeder viewers should spare (asked only for what no
+    /// viewer offers and for urgent deadlines).
     #[wasm_bindgen(js_name = addPeer)]
-    pub fn add_peer(&mut self, now: f64) -> f64 {
-        self.t.add_peer(now as u64).0 as f64
+    pub fn add_peer(&mut self, now: f64, server: bool) -> f64 {
+        self.t.add_peer_as(now as u64, server).0 as f64
     }
     #[wasm_bindgen(js_name = peerData)]
     pub fn peer_data(&mut self, now: f64, peer: f64, data: &[u8]) {

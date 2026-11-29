@@ -1,6 +1,7 @@
 //! `hm-node`: seeds Harbor media beside a Polycentric server.
 
 mod http;
+mod signal;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -65,6 +66,7 @@ async fn main() -> Result<()> {
         seed: node::random_u64(),
     });
     let torrents = node.load_store(Fetch::Everything).await?;
+    signal::spawn(node.clone());
     let tcp_addr = tcp::listen(node.clone(), args.tcp).await?;
     let listener = if args.no_rtc {
         None

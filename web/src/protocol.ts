@@ -14,7 +14,7 @@ export type RangeControl = { type: "pull" } | { type: "cancel" };
 /** Pages ↔ owner on the `harbor-media` BroadcastChannel. */
 export type Broadcast =
   | { type: "playhead"; infohash: string; path: string; time: number; duration: number }
-  | { type: "watch"; infohash: string; origin: string; nodes?: string[] }
+  | { type: "watch"; infohash: string; origin: string; nodes?: string[]; fetchAll?: boolean }
   /** A window became the owner: pages say again what they watch. */
   | { type: "owner-ready" }
   | { type: "piece"; infohash: string; piece: number; source: string }

@@ -12,6 +12,10 @@
 //! the swarm is public, so the listener admits any browser and BitTorrent's
 //! own handshake and Merkle checks govern what follows.
 //!
+//! The same port answers plain STUN Binding requests (no credentials), so
+//! browsers learn their public address from the nodes they already use and
+//! need no third-party STUN server for browser-to-browser sessions.
+//!
 //! The certificate derives from the node's Ed25519 key, so its fingerprint is
 //! stable across restarts without stored state. Ported from Pixel Brite's
 //! `iroh-webrtc-transport` LAN listener.
@@ -43,7 +47,9 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::stun::attributes::ATTR_USERNAME;
-use webrtc::stun::message::{BINDING_REQUEST, Message as StunMessage, is_message as is_stun_message};
+use webrtc::stun::fingerprint::FINGERPRINT;
+use webrtc::stun::message::{BINDING_REQUEST, BINDING_SUCCESS, Message as StunMessage, Setter, is_message as is_stun_message};
+use webrtc::stun::xoraddr::XorMappedAddress;
 use webrtc::util::Conn;
 
 /// The only fragment version.
@@ -405,6 +411,24 @@ impl Mux {
         Ok(mux)
     }
 
+    /// Answers a credential-less STUN Binding request with the sender's address (RFC 5389).
+    async fn answer_binding(&self, request: &StunMessage, from: SocketAddr) {
+        let raw = {
+            let mut response = StunMessage::new();
+            let setters: [Box<dyn Setter>; 4] = [
+                Box::new(BINDING_SUCCESS),
+                Box::new(request.transaction_id),
+                Box::new(XorMappedAddress { ip: from.ip(), port: from.port() }),
+                Box::new(FINGERPRINT),
+            ];
+            if response.build(&setters).is_err() {
+                return;
+            }
+            response.raw
+        };
+        let _ = self.socket.send_to(&raw, from).await;
+    }
+
     fn refuse(&self, ufrag: &str) {
         self.pending.lock().unwrap().insert(ufrag.to_owned(), Pending::Refused(Instant::now()));
     }
@@ -424,6 +448,9 @@ impl Mux {
         }
         let (attr, found) = message.attributes.get(ATTR_USERNAME);
         if !found {
+            if message.typ == BINDING_REQUEST {
+                self.answer_binding(&message, from).await;
+            }
             return;
         }
         let Ok(username) = String::from_utf8(attr.value) else { return };

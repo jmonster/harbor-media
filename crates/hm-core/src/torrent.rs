@@ -66,16 +66,19 @@ pub struct Config {
     pub client: String,
     /// Seconds of playback the deadline window covers ahead of a read or the playhead.
     pub readahead_secs: u64,
-    /// Bytes per second assumed for a file whose rate is unknown.
+    /// Bytes per second assumed for a file whose rate is unknown (2.5 Mbit/s,
+    /// a typical web video rate) until the player reports its duration.
     pub default_byterate: u64,
     /// Largest web seed range.
     pub web_seed_range: u64,
     /// Web seed ranges in flight per seed.
     pub web_seed_parallel: usize,
-    /// Use web seeds for every wanted piece (`true`), or only for pieces no
-    /// peer offers and deadline pieces due within [`Config::web_seed_urgent_ms`].
+    /// Use web seeds for every wanted piece (`true`), or as servers: window
+    /// pieces due within [`Config::server_horizon_ms`] and pieces no peer offers.
     pub web_seed_always: bool,
-    pub web_seed_urgent_ms: u64,
+    /// How close to its deadline a window piece must be before servers (web
+    /// seeds and server peers) are asked for it; until then viewers are.
+    pub server_horizon_ms: u64,
     /// Bytes buffered for the head and the tail of an opened file.
     pub edge_bytes: u64,
 }
@@ -90,16 +93,18 @@ impl Default for Config {
             extensions: Vec::new(),
             client: "harbor-media".into(),
             readahead_secs: 20,
-            default_byterate: 1 << 20,
+            default_byterate: 312_500,
             web_seed_range: 4 << 20,
             web_seed_parallel: 2,
             web_seed_always: false,
-            web_seed_urgent_ms: 3000,
+            server_horizon_ms: 8000,
             edge_bytes: 512 * 1024,
         }
     }
 }
 
+/// The extension through which nodes introduce browsers to each other.
+pub const SIGNAL_EXTENSION: &str = "hm_signal";
 const CHOKE_INTERVAL_MS: u64 = 10_000;
 const OPTIMISTIC_INTERVAL_MS: u64 = 30_000;
 const KEEPALIVE_MS: u64 = 90_000;
@@ -113,6 +118,9 @@ const MIN_QUEUE: usize = 4;
 struct Peer {
     id: PeerId,
     key: PeerKey,
+    /// A server: asked only for what no other peer offers and urgent
+    /// deadlines, and left out of availability.
+    server: bool,
     framer: Framer,
     out: Vec<u8>,
     remote: Option<Handshake>,
@@ -318,6 +326,12 @@ impl Torrent {
 
     /// Registers a new connection and queues our handshake.
     pub fn add_peer(&mut self, now: u64) -> PeerId {
+        self.add_peer_as(now, false)
+    }
+
+    /// Registers a connection to a server (a seeder that viewers should
+    /// spare), or to an ordinary peer.
+    pub fn add_peer_as(&mut self, now: u64, server: bool) -> PeerId {
         self.now = now;
         let key = self.alloc_key();
         let id = PeerId((u64::from(self.generations[key as usize]) << 32) | u64::from(key));
@@ -325,6 +339,7 @@ impl Torrent {
         let mut peer = Peer {
             id,
             key,
+            server,
             framer: Framer::default(),
             out: Vec::new(),
             remote: None,
@@ -478,7 +493,9 @@ impl Torrent {
                 let peer = self.peer(id).unwrap();
                 if peer.bits.set(p as usize) {
                     peer.counted = true;
-                    if peer.bits.all() {
+                    if peer.server {
+                        peer.seed = peer.bits.all();
+                    } else if peer.bits.all() {
                         // Count it once as a seed instead of once per piece.
                         peer.seed = true;
                         let mut before = peer.bits.clone();
@@ -499,7 +516,9 @@ impl Torrent {
                 peer.counted = true;
                 peer.seed = bits.all();
                 peer.bits = bits.clone();
-                self.picker.peer_bitfield(&bits);
+                if !peer.server {
+                    self.picker.peer_bitfield(&bits);
+                }
                 self.update_interest(id);
             }
             Message::Request { piece, begin, len } => self.on_request(id, piece, begin, len)?,
@@ -540,7 +559,10 @@ impl Torrent {
     fn update_interest(&mut self, id: PeerId) {
         let complete = self.picker.complete() && self.picker.fetch() == Fetch::Everything;
         let peer = self.peers[id.slot() as usize].as_ref().unwrap();
-        if complete && peer.seed {
+        // Two seeds have nothing to trade, unless the link carries signaling
+        // that introduces other peers.
+        let signaling = peer.ext_ids.contains_key(SIGNAL_EXTENSION) && self.config.extensions.iter().any(|e| e == SIGNAL_EXTENSION);
+        if complete && peer.seed && !signaling {
             self.close(id, "both seeds");
             return;
         }
@@ -570,9 +592,10 @@ impl Torrent {
             return;
         }
         let (key, seed) = (peer.key, peer.seed);
+        let server = peer.server.then_some(self.config.server_horizon_ms);
         let bits = std::mem::take(&mut self.peers[id.slot() as usize].as_mut().unwrap().bits);
         let mut blocks = Vec::new();
-        self.picker.pick(key, &bits, seed, want, now, &mut blocks);
+        self.picker.pick(key, &bits, seed, server, want, now, &mut blocks);
         let peer = self.peers[id.slot() as usize].as_mut().unwrap();
         peer.bits = bits;
         for b in &blocks {
@@ -897,7 +920,7 @@ impl Torrent {
             self.peers[id.slot() as usize] = Some(peer);
             return;
         }
-        if peer.counted {
+        if peer.counted && !peer.server {
             let bits = if peer.seed { Bitfield::full(peer.bits.len()) } else { peer.bits.clone() };
             self.picker.peer_gone(&bits, peer.key);
         } else {
@@ -923,34 +946,46 @@ impl Torrent {
     }
 
     fn schedule_web_seeds(&mut self, now: u64) {
-        // Without an unchoked peer, the web seeds serve everything wanted;
-        // otherwise only what no peer offers and deadlines about to pass.
-        let always = self.config.web_seed_always || !self.peers.iter().flatten().any(|p| !p.peer_choking);
-        let urgent = now + self.config.web_seed_urgent_ms;
+        let always = self.config.web_seed_always;
+        let horizon = self.config.server_horizon_ms;
         for seed in 0..self.web_seeds.len() {
             if self.web_seeds[seed].retry_at > now {
                 continue;
             }
             while self.http.iter().filter(|h| h.seed == seed).count() < self.config.web_seed_parallel {
-                let first = self
-                    .picker
-                    .first_whole(|_, deadline, avail| always || avail == 0 || deadline.is_some_and(|d| d <= urgent));
+                let first = if always {
+                    self.picker.first_whole(|_, _, _| true)
+                } else {
+                    let streaming = self.picker.fetch() == Fetch::Streaming;
+                    self.picker.first_whole(|_, deadline, avail| match deadline {
+                        Some(d) if d <= now + horizon => true,
+                        Some(_) if streaming => false,
+                        _ => avail == 0,
+                    })
+                };
                 let Some(first) = first else { break };
-                self.start_http(seed, first, now);
+                if !self.start_http(seed, first, now) {
+                    break;
+                }
             }
         }
     }
 
-    fn start_http(&mut self, seed: usize, first: u32, now: u64) {
+    fn start_http(&mut self, seed: usize, first: u32, now: u64) -> bool {
         let key = self.web_seeds[seed].key;
         if !self.picker.claim_whole(first, key, now) {
-            return;
+            return false;
         }
         let (file, offset) = self.meta.info.piece_location(first).unwrap();
         let f = &self.meta.info.files[file];
         let max_pieces = (self.config.web_seed_range / self.meta.info.piece_len).max(1) as u32;
         let mut last = first;
-        while last + 1 < f.first_piece + f.pieces && last + 1 - first < max_pieces && self.picker.claim_whole(last + 1, key, now) {
+        let horizon = self.config.server_horizon_ms;
+        while last + 1 < f.first_piece + f.pieces
+            && last + 1 - first < max_pieces
+            && (self.config.web_seed_always || self.picker.server_may_serve(last + 1, now, horizon))
+            && self.picker.claim_whole(last + 1, key, now)
+        {
             last += 1;
         }
         let end = (u64::from(last - f.first_piece + 1) * self.meta.info.piece_len).min(f.len);
@@ -961,6 +996,7 @@ impl Torrent {
         for p in first..=last {
             self.ensure_hash(p, now);
         }
+        true
     }
 
     /// Body bytes of a web seed response, in order.
@@ -1075,11 +1111,24 @@ impl Torrent {
         self.picker.set_edges(edges);
     }
 
-    /// A player read at `offset` of `file` (a range request); its bytes are due now.
+    /// When a read at `offset` of `file` is due: now, unless the playhead is
+    /// known and behind it, then when playback reaches it.
+    fn read_deadline(&self, file: usize, offset: u64, now: u64) -> u64 {
+        match self.playheads.get(&file) {
+            Some(&(playhead, at)) => {
+                let rate = self.byterate(file);
+                let reached = at + offset.saturating_sub(playhead) * 1000 / rate;
+                reached.max(now)
+            }
+            None => now,
+        }
+    }
+
+    /// A player read at `offset` of `file` (a range request).
     pub fn open_stream(&mut self, now: u64, id: u64, file: usize, offset: u64) {
         self.now = now;
         self.streams.insert(id, Stream { file, offset });
-        let w = self.window_for(file, offset, now);
+        let w = self.window_for(file, offset, self.read_deadline(file, offset, now));
         self.picker.set_window(id << 1, w);
         self.update_edges();
         self.refresh_all(now);
@@ -1093,7 +1142,7 @@ impl Torrent {
         let Some(s) = self.streams.get_mut(&id) else { return };
         s.offset = offset;
         let file = s.file;
-        let w = self.window_for(file, offset, now);
+        let w = self.window_for(file, offset, self.read_deadline(file, offset, now));
         self.picker.set_window(id << 1, w);
         self.refresh_all(now);
         self.schedule(now);
@@ -1158,6 +1207,11 @@ impl Torrent {
         }
         for id in idle {
             self.close(id, "idle");
+        }
+        // Time makes window pieces due for servers: refill every queue.
+        let ready: Vec<PeerId> = self.peers.iter().flatten().filter(|p| p.remote.is_some()).map(|p| p.id).collect();
+        for id in ready {
+            self.fill_requests(id, now);
         }
         self.schedule(now);
         self.flush();
