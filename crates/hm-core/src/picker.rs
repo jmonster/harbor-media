@@ -545,43 +545,54 @@ impl Picker {
         }
     }
 
-    /// Picks up to `max_pieces` whole, untouched pieces for a web seed, in
-    /// picking order, marking all their blocks requested by `key`.
-    pub fn pick_whole(&mut self, key: PeerKey, max_pieces: usize, now: u64, out: &mut Vec<u32>) {
-        let start = out.len();
-        let max = start + max_pieces;
+    /// Whether `p` is wanted now: in a window, an edge, or anything when fetching everything.
+    pub fn wanted(&mut self, p: u32) -> bool {
+        if self.have.get(p as usize) {
+            return false;
+        }
+        if self.fetch == Fetch::Everything || self.edges.contains(&p) {
+            return true;
+        }
+        self.rebuild_critical();
+        self.critical.iter().any(|&(_, c)| c == p)
+    }
+
+    /// Claims an untouched, wanted piece whole for `key` (a web seed), marking
+    /// every block requested. Returns false if it is started, held or unwanted.
+    pub fn claim_whole(&mut self, p: u32, key: PeerKey, now: u64) -> bool {
+        if p >= self.len() || self.partial.contains_key(&p) || !self.wanted(p) {
+            return false;
+        }
+        let mut blocks = Vec::new();
+        self.take_block(p, key, now, &mut blocks, usize::MAX);
+        true
+    }
+
+    /// The first untouched wanted piece in picking order that `accept` admits
+    /// (given its deadline, if it has one), for a web seed's next range.
+    pub fn first_whole(&mut self, accept: impl Fn(u32, Option<u64>, u32) -> bool) -> Option<u32> {
         self.rebuild_critical();
         let untouched = |s: &Self, p: u32| !s.have.get(p as usize) && !s.partial.contains_key(&p);
-        let mut candidates: Vec<u32> = self.critical.iter().map(|&(_, p)| p).collect();
-        candidates.extend(self.edges.iter().copied());
-        let mut blocks = Vec::new();
-        for p in candidates {
-            if out.len() >= max {
-                return;
+        for &(deadline, p) in &self.critical {
+            if untouched(self, p) && accept(p, Some(deadline), self.availability(p)) {
+                return Some(p);
             }
-            if untouched(self, p) && !out[start..].contains(&p) {
-                blocks.clear();
-                self.take_block(p, key, now, &mut blocks, usize::MAX);
-                out.push(p);
+        }
+        for &p in &self.edges {
+            if untouched(self, p) && accept(p, None, self.availability(p)) {
+                return Some(p);
             }
         }
         if self.fetch == Fetch::Everything {
-            // Rarest first: pieces the swarm lacks most.
-            let buckets = self.starts.len() - 1;
-            for a in 0..buckets {
-                for i in self.starts[a]..self.starts[a + 1] {
-                    if out.len() >= max {
-                        return;
-                    }
-                    let p = self.order[i as usize];
-                    if untouched(self, p) {
-                        blocks.clear();
-                        self.take_block(p, key, now, &mut blocks, usize::MAX);
-                        out.push(p);
-                    }
+            // Rarest first: what the swarm lacks most.
+            for i in 0..self.active_len() {
+                let p = self.order[i as usize];
+                if untouched(self, p) && accept(p, None, self.availability(p)) {
+                    return Some(p);
                 }
             }
         }
+        None
     }
 
     /// Whether `bits` holds a piece we still want.
@@ -743,11 +754,14 @@ mod tests {
         let n = 6;
         let mut p = Picker::new(vec![BLOCK as u32 * 4; n], bits(n, &[1]), Fetch::Everything, 3);
         p.set_window(1, Some(Window { start: 2, end: 4, deadline: 0, ms_per_piece: 1 }));
-        let mut out = Vec::new();
-        p.pick_whole(9, 3, 0, &mut out);
-        assert_eq!(out, vec![2, 3, 0]);
+        assert_eq!(p.first_whole(|_, _, _| true), Some(2));
+        assert!(p.claim_whole(2, 9, 0));
+        assert!(p.claim_whole(3, 9, 0));
+        assert!(!p.claim_whole(3, 9, 0));
+        assert!(!p.claim_whole(1, 9, 0), "already held");
+        assert_eq!(p.first_whole(|_, d, _| d.is_none()), Some(0));
         let mut blocks = Vec::new();
         p.pick(0, &Bitfield::new(n), true, 100, 0, &mut blocks);
-        assert!(blocks.iter().all(|b| ![2, 3, 0].contains(&b.piece)));
+        assert!(blocks.iter().all(|b| ![2, 3].contains(&b.piece)));
     }
 }

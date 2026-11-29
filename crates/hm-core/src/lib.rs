@@ -7,3 +7,5 @@ pub mod merkle;
 pub mod metainfo;
 pub mod picker;
 pub mod sign;
+pub mod torrent;
+pub mod wire;
