@@ -9,9 +9,17 @@ rust-version.workspace = true
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
 [dependencies]
 hm-core = { path = "../hm-core" }
-hm-net = { path = "../hm-net" }
+hm-net = { path = "../hm-net", default-features = false }
 anyhow = "1"
 reqwest = { version = "0.13", default-features = false }
 serde_json = "1"

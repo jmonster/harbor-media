@@ -43,6 +43,27 @@ install_harbor() {
 }
 
 BIN="$CARGO_TARGET_DIR/release"
+IOS_OUT="$HM_TMP/ios-module"
+
+# Harbor's iOS module: hm-ffi for device and simulator as an xcframework, and its Swift bindings.
+build_ios_module() {
+  cargo build --release -p hm-ffi --lib --target aarch64-apple-ios
+  cargo build --release -p hm-ffi --lib --target aarch64-apple-ios-sim
+  cargo build --release -p hm-ffi --features bindgen --bin uniffi-bindgen
+  rm -rf "$IOS_OUT"; mkdir -p "$IOS_OUT/Generated" "$IOS_OUT/headers"
+  "$BIN/uniffi-bindgen" generate --library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libhm_ffi.a" --language swift --out-dir "$IOS_OUT/Generated"
+  cp "$IOS_OUT/Generated/hm_ffiFFI.h" "$IOS_OUT/headers/"
+  cp "$IOS_OUT/Generated/hm_ffiFFI.modulemap" "$IOS_OUT/headers/module.modulemap"
+  xcodebuild -create-xcframework \
+    -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libhm_ffi.a" -headers "$IOS_OUT/headers" \
+    -library "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libhm_ffi.a" -headers "$IOS_OUT/headers" \
+    -output "$IOS_OUT/HarborMediaFFI.xcframework" >/dev/null
+  local module=../polycentric/apps/harbor/modules/harbor-media/ios
+  rm -rf "$module/HarborMediaFFI.xcframework" "$module/Generated"
+  mkdir -p "$module/Generated"
+  cp -R "$IOS_OUT/HarborMediaFFI.xcframework" "$module/"
+  cp "$IOS_OUT/Generated/hm_ffi.swift" "$module/Generated/"
+}
 FIXTURES="$HM_TMP/fixtures"
 
 # A 90 s 720p H.264/AAC MP4 with its index at the end, as cameras write them.
@@ -214,6 +235,7 @@ case "${1:-}" in
       *) usage ;;
     esac ;;
   build) build_native; build_web ;;
+  ios-module) build_ios_module ;;
   demo)
     build_native; build_web
     case "${2:-}" in

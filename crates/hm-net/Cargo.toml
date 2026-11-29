@@ -11,15 +11,22 @@ hm-core = { path = "../hm-core" }
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
-async-trait = "0.1"
+async-trait = { version = "0.1", optional = true }
 bytes = "1"
-data-encoding = "2"
-getrandom = "0.3"
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-rcgen = "0.13"
-webrtc = "0.17"
+data-encoding = { version = "2", optional = true }
+getrandom = { version = "0.3", features = ["std"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
+rcgen = { version = "0.13", optional = true }
+webrtc = { version = "0.17", optional = true }
 mainline = "6"
 futures-util = "0.3"
 axum = "0.8"
 tokio-stream = "0.1"
-librqbit-utp = "0.7"
+librqbit-utp = { version = "0.7", optional = true }
+
+[features]
+default = ["webrtc-direct", "utp"]
+# uTP (BEP 29); its socket layer does not build for iOS.
+utp = ["dep:librqbit-utp"]
+# The WebRTC Direct listener nodes run for browsers (not needed by apps).
+webrtc-direct = ["dep:async-trait", "dep:data-encoding", "dep:p256", "dep:rcgen", "dep:webrtc"]
