@@ -13,6 +13,7 @@ mkdir -p "$TMPDIR"
 
 WEB_OUT="$HM_TMP/web"
 WASM_PKG="$HM_TMP/wasm-pkg"
+HARBOR_OUT="$HM_TMP/harbor-web"
 
 build_native() { cargo build --release -p hm -p hm-node; }
 
@@ -26,6 +27,19 @@ build_web() {
   mkdir -p "$WEB_OUT"
   (cd web && bun build src/demo.ts src/sw.ts src/storage.ts --outdir "$WEB_OUT" --target browser --minify-syntax)
   cp web/index.html "$WASM_PKG/hm_wasm_bg.wasm" "$WEB_OUT/"
+  (cd web && bun build src/hasher.ts --outdir "$WEB_OUT" --target browser --format esm --minify-syntax >/dev/null)
+  # Harbor's web app serves these from its public directory: the service worker at /hm-sw.js, the rest under /hm/.
+  rm -rf "$HARBOR_OUT"; mkdir -p "$HARBOR_OUT/hm"
+  (cd web && bun build src/harbor.ts --outfile "$HARBOR_OUT/hm/harbor-media.js" --target browser --format esm --minify-syntax >/dev/null)
+  cp "$WEB_OUT/sw.js" "$HARBOR_OUT/hm-sw.js"
+  cp "$WEB_OUT/storage.js" "$WEB_OUT/hasher.js" "$WASM_PKG/hm_wasm_bg.wasm" "$HARBOR_OUT/hm/"
+}
+
+# Puts the browser package into Harbor's public directory (build output, ignored there).
+install_harbor() {
+  local public=../polycentric/apps/harbor/public
+  rm -rf "$public/hm" "$public/hm-sw.js"
+  cp -R "$HARBOR_OUT/hm" "$HARBOR_OUT/hm-sw.js" "$public/"
 }
 
 BIN="$CARGO_TARGET_DIR/release"
@@ -105,13 +119,13 @@ start_postgres() {
   done
 }
 
-# start_polycentric <name a|b> <port>
+# start_polycentric <name a|b> <port> [public url]: the public URL (default its own) is the server's name.
 start_polycentric() {
-  local name="$1" port="$2"
+  local name="$1" port="$2" public="${3:-http://127.0.0.1:$2}"
   port_free "$port"
   mkdir -p "$HM_TMP/poly"
   HARBOR_LISTEN="127.0.0.1:$port" HARBOR_DATABASE_URL="postgres://postgres@127.0.0.1:$PG_PORT/polycentric_$name" \
-    HARBOR_SERVER_NAME="http://127.0.0.1:$port" HARBOR_ALLOW_HOSTS="http://127.0.0.1:$port" \
+    HARBOR_SERVER_NAME="$public" HARBOR_ALLOW_HOSTS="$public,http://127.0.0.1:$port" \
     HARBOR_CONTENT_BLOB_OS_BUCKET=unused HARBOR_CONTENT_BLOB_OS_ENDPOINT=http://127.0.0.1:9 HARBOR_CONTENT_BLOB_OS_ACCESS_KEY=unused \
     HARBOR_CONTENT_BLOB_OS_SECRET_KEY=unused HARBOR_CONTENT_BLOB_OS_FORCE_PATH_STYLE=true RUST_LOG=warn \
     "$POLY_BIN/server" > "$HM_TMP/poly/$name.log" 2>&1 &
@@ -163,6 +177,25 @@ port_free() {
   fi
 }
 
+# D7: Postgres, two Polycentric servers, each behind a pinning node that proxies everything but
+# /media/* to it (as the production reverse proxy does), and Harbor web pointed at the nodes.
+start_d7() {
+  local base="$1" harbor="$2"
+  start_postgres
+  start_polycentric a $((base + 1)) "http://127.0.0.1:$((base + 81))"; POLY_PIDS="$!"
+  start_polycentric b $((base + 2)) "http://127.0.0.1:$((base + 82))"; POLY_PIDS="$POLY_PIDS $!"
+  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --upstream "http://127.0.0.1:$((base + 1))" --dht "127.0.0.1:$((base + 95))" --dht-root
+  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2)) --upstream "http://127.0.0.1:$((base + 2))" --dht "127.0.0.1:$((base + 96))" --dht-bootstrap "127.0.0.1:$((base + 95))"
+  install_harbor
+  port_free "$harbor"
+  (cd ../polycentric/apps/harbor && APP_VARIANT=dev CI=1 BROWSER=none \
+    EXPO_PUBLIC_HARBOR_SEED_SERVERS="http://127.0.0.1:$((base + 81)),http://127.0.0.1:$((base + 82))" \
+    exec npx expo start --web --port "$harbor" > "$HM_TMP/harbor-web.log" 2>&1) &
+  PIDS+=("$!")
+  for _ in $(seq 600); do curl -sf -o /dev/null "http://127.0.0.1:$harbor/" && return 0; sleep 0.5; done
+  echo "Harbor web did not start; see $HM_TMP/harbor-web.log" >&2; return 1
+}
+
 PIDS=()
 STOP_PG=""
 trap 'for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null; done; [[ -n "$STOP_PG" ]] && "$PG_BIN/pg_ctl" -D "$STOP_PG" stop -m fast >/dev/null 2>&1; true' EXIT
@@ -199,6 +232,11 @@ case "${1:-}" in
         echo "    the Polycentric servers (kill $POLY_PIDS) and open http://127.0.0.1:8083/?post=$POST&server=http://127.0.0.1:8001"
         wait ;;
       d6) cargo build --release -p hm-sim; "$BIN/hm-sim" ;;
+      d7)
+        build_polycentric
+        start_d7 8000 8100
+        echo "D7: open http://127.0.0.1:8100/ , create an identity, attach a video in the composer and post; the toast says Published"
+        wait ;;
       d3)
         start_node A 8080 6881 6882 --web "$WEB_OUT"
         echo "D3: open http://127.0.0.1:8080/?t=$INFOHASH&path=$MEDIA_PATH&fetch=all in one browser,"
@@ -250,6 +288,11 @@ print("D6 check:", "passed" if not failed else "failed: " + ", ".join(failed))
 sys.exit(1 if failed else 0)
 PY
         ;;
+      d7)
+        build_polycentric
+        start_d7 18000 18100
+        HM_BASE="http://127.0.0.1:18100" HM_HARBOR="http://127.0.0.1:18100" HM_CLIP="$(fixture_video)" \
+          HM_NODES="http://127.0.0.1:18081 http://127.0.0.1:18082" playwright tests/d7.spec.ts "${@:3}" ;;
       d5)
         build_polycentric
         projects=(chromium webkit)

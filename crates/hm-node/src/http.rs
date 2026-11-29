@@ -32,16 +32,21 @@ pub struct AppState {
     pub public: String,
     pub contact: Option<Contact>,
     pub web_seed: bool,
+    pub upstream: Option<String>,
+    pub http: reqwest::Client,
 }
 
 type Library = AppState;
 
 pub fn router(library: Arc<Library>, web: Option<PathBuf>) -> Router {
+    let proxied = library.upstream.is_some();
     let mut r = Router::new()
         .route("/media/node.json", get(node_json))
         .route("/media/{*rest}", get(media).head(media).options(preflight))
-        .with_state(library);
-    if let Some(dir) = web {
+        .with_state(library.clone());
+    if proxied {
+        r = r.fallback(move |req: axum::extract::Request| proxy(library.clone(), req));
+    } else if let Some(dir) = web {
         r = r.fallback(move |method: Method, uri: axum::http::Uri| static_file(dir.clone(), method, uri));
     }
     r
@@ -209,6 +214,31 @@ async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path
         r.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{}/{len}", end - 1)).unwrap());
     }
     r
+}
+
+/// Forwards a request to the upstream origin and streams the answer back.
+async fn proxy(lib: Arc<Library>, req: axum::extract::Request) -> Response {
+    let upstream = lib.upstream.as_deref().unwrap();
+    let url = format!("{upstream}{}", req.uri().path_and_query().map_or("/", |p| p.as_str()));
+    let mut forward = lib.http.request(req.method().clone(), url);
+    for (name, value) in req.headers() {
+        if name != header::HOST && name != header::CONNECTION && name != header::TRANSFER_ENCODING {
+            forward = forward.header(name, value);
+        }
+    }
+    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
+    match forward.body(body).send().await {
+        Ok(answer) => {
+            let mut r = Response::builder().status(answer.status().as_u16());
+            for (name, value) in answer.headers() {
+                if name != header::CONNECTION && name != header::TRANSFER_ENCODING {
+                    r = r.header(name, value);
+                }
+            }
+            r.body(Body::from_stream(answer.bytes_stream())).unwrap_or_else(|_| status(StatusCode::BAD_GATEWAY))
+        }
+        Err(_) => status(StatusCode::BAD_GATEWAY),
+    }
 }
 
 async fn static_file(dir: PathBuf, method: Method, uri: axum::http::Uri) -> Response {

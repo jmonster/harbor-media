@@ -41,6 +41,70 @@ pub fn infohash_of(info: &[u8]) -> Result<String, JsError> {
     Ok(metainfo::hex(&Info::parse(info)?.infohash))
 }
 
+/// Hashes one file incrementally (BEP 52 Merkle tree), for publishing from the browser.
+#[wasm_bindgen]
+pub struct Hasher {
+    inner: Option<hm_core::merkle::FileHasher>,
+}
+
+#[wasm_bindgen]
+impl Hasher {
+    #[wasm_bindgen(constructor)]
+    pub fn new(piece_len: f64) -> Hasher {
+        Hasher { inner: Some(hm_core::merkle::FileHasher::new(piece_len as u64)) }
+    }
+    pub fn update(&mut self, data: &[u8]) {
+        if let Some(h) = self.inner.as_mut() {
+            h.update(data);
+        }
+    }
+    /// `{root, length, layer}`: the file root, its length and its piece layer (concatenated hashes).
+    pub fn finish(&mut self) -> Result<JsValue, JsError> {
+        let h = self.inner.take().ok_or_else(|| JsError::new("already finished"))?;
+        let (root, len, layer) = h.finish();
+        let o = Object::new();
+        set(&o, "root", Uint8Array::from(&root[..]));
+        set(&o, "length", len as f64);
+        set(&o, "layer", Uint8Array::from(&layer.concat()[..]));
+        Ok(o.into())
+    }
+}
+
+/// The piece length for a torrent of `total` bytes.
+#[wasm_bindgen(js_name = choosePieceLength)]
+pub fn choose_piece_length(total: f64) -> f64 {
+    metainfo::choose_piece_len(total as u64) as f64
+}
+
+/// Builds a v2 torrent from hashed files `[{name, root, length, layer}]` (one
+/// file: the torrent is that file; several: they sit under `name`).
+/// Returns `{infohash, info, torrent, files: [path]}`.
+#[wasm_bindgen(js_name = makeTorrent)]
+pub fn make_torrent(name: &str, piece_len: f64, files: Array) -> Result<JsValue, JsError> {
+    let get = |o: &JsValue, k: &str| Reflect::get(o, &JsValue::from_str(k)).map_err(|_| JsError::new("bad file entry"));
+    let single = files.length() == 1;
+    let mut new = Vec::new();
+    for f in files.iter() {
+        let file_name = get(&f, "name")?.as_string().ok_or_else(|| JsError::new("file name"))?;
+        let root: Vec<u8> = Uint8Array::new(&get(&f, "root")?).to_vec();
+        let len = get(&f, "length")?.as_f64().ok_or_else(|| JsError::new("file length"))? as u64;
+        let layer: Vec<u8> = Uint8Array::new(&get(&f, "layer")?).to_vec();
+        new.push(metainfo::NewFile {
+            components: if single { Vec::new() } else { vec![file_name] },
+            len,
+            root: (len > 0).then(|| root.as_slice().try_into()).transpose().map_err(|_| JsError::new("root"))?,
+            piece_layer: layer.chunks(32).map(|c| c.try_into().unwrap()).collect(),
+        });
+    }
+    let meta = metainfo::build(name, piece_len as u64, new)?;
+    let o = Object::new();
+    set(&o, "infohash", metainfo::hex(&meta.info.infohash));
+    set(&o, "info", Uint8Array::from(&meta.info.raw[..]));
+    set(&o, "torrent", Uint8Array::from(&meta.to_torrent()[..]));
+    set(&o, "files", meta.info.files.iter().map(|f| JsValue::from_str(&f.path_string())).collect::<Array>());
+    Ok(o.into())
+}
+
 /// A gRPC-web `FeedsService/GetPost` request body.
 #[wasm_bindgen(js_name = getPostRequest)]
 pub fn get_post_request(identity: &str, sequence: f64) -> Vec<u8> {
@@ -96,7 +160,12 @@ impl Swarm {
     pub fn new(bytes: &[u8], info_only: bool, have: Option<Vec<u8>>, streaming: bool, seed: f64, peer_id: &[u8]) -> Result<Swarm, JsError> {
         let meta = if info_only { Metainfo::from_info(Info::parse(bytes)?) } else { Metainfo::parse(bytes)? };
         let n = meta.info.total_pieces() as usize;
-        let have = have.and_then(|b| Bitfield::from_wire(&b, n)).unwrap_or_else(|| Bitfield::new(n));
+        // An empty `have` (zero bytes) means every piece: the publisher's own files.
+        let have = match have {
+            Some(b) if b.is_empty() => Bitfield::full(n),
+            Some(b) => Bitfield::from_wire(&b, n).unwrap_or_else(|| Bitfield::new(n)),
+            None => Bitfield::new(n),
+        };
         let peer_id: [u8; 20] = peer_id.try_into().map_err(|_| JsError::new("peer id must be 20 bytes"))?;
         let config = Config {
             peer_id,

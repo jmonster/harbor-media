@@ -12,7 +12,7 @@ export type Started = {
   watch: (watch: Omit<Watch, "type">) => void;
 };
 
-export async function startHarborMedia(urls: { worker: string; storage: string; wasm?: string }): Promise<Started> {
+export async function startHarborMedia(urls: { worker: string; storage: string; wasm?: string; hasher?: string }): Promise<Started> {
   let owner: Owner | undefined;
   const sw = navigator.serviceWorker;
   sw.addEventListener("message", (event) => {

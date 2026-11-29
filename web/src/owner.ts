@@ -3,7 +3,8 @@
  * core, holds every connection, and answers the service worker's range
  * requests with verified bytes from OPFS.
  */
-import init, { Swarm, verifyAuthorList } from "./wasm/hm_wasm.js";
+import init, { Swarm, choosePieceLength, makeTorrent, verifyAuthorList } from "./wasm/hm_wasm.js";
+import type { HashReply, HashRequest } from "./hasher";
 import { cacheGet, cacheSet } from "./cache";
 import { type Broadcast, CHANNEL, type PeerView, type RangeControl, type RangeOpen, type RangeReply, mimeFor } from "./protocol";
 import type { StorageReply, StorageRequest } from "./storage";
@@ -34,7 +35,15 @@ type Ctx = {
   /** The author's BEP 44 list, as a node returned it and this browser verified it. */
   authorList?: { seq: number; infohashes: string[] };
   authorListError?: string;
+  /** A torrent this browser published: its files are read straight from the picked File objects. */
+  sourceFiles?: File[];
+  /** Node keys by the server origin they were learned from, and the origins whose node holds every piece. */
+  nodeOrigins: Map<string, string>;
+  published: Set<string>;
+  onPublished?: (origin: string) => void;
 };
+
+export type Published = { infohash: string; info: Uint8Array; torrent: Uint8Array; files: string[] };
 
 /** At most this many peers per swarm. */
 const MAX_PEERS = 30;
@@ -131,9 +140,80 @@ export class Owner {
     }, 1000);
   }
 
-  static async create(urls: { storage: string; wasm?: string }): Promise<Owner> {
+  private urls: { storage: string; wasm?: string; hasher?: string } = { storage: "" };
+
+  static async create(urls: { storage: string; wasm?: string; hasher?: string }): Promise<Owner> {
     await init(urls.wasm ? { module_or_path: urls.wasm } : undefined);
-    return new Owner(urls.storage);
+    const owner = new Owner(urls.storage);
+    owner.urls = urls;
+    return owner;
+  }
+
+  /**
+   * Hashes `files` into a torrent (in a worker) and starts seeding it from
+   * the File objects themselves. The returned info dictionary goes in the post.
+   */
+  async publish(files: File[], name: string, onProgress?: (done: number, total: number) => void): Promise<Published> {
+    if (!this.urls.hasher || !this.urls.wasm) throw new Error("Publishing needs the hasher and WASM URLs");
+    const total = files.reduce((n, f) => n + f.size, 0);
+    const pieceLength = choosePieceLength(total);
+    const worker = new Worker(this.urls.hasher, { type: "module" });
+    const entries = await new Promise<Extract<HashReply, { type: "done" }>["entries"]>((resolve, reject) => {
+      worker.onmessage = (event: MessageEvent<HashReply>) => {
+        const msg = event.data;
+        if (msg.type === "progress") onProgress?.(msg.done, msg.total);
+        else if (msg.type === "done") resolve(msg.entries);
+        else reject(new Error(msg.message));
+      };
+      worker.postMessage({ wasm: new URL(this.urls.wasm!, location.href).href, pieceLength, files } satisfies HashRequest);
+    }).finally(() => worker.terminate());
+    const made = makeTorrent(name, pieceLength, entries) as Published;
+    const seed = crypto.getRandomValues(new Uint32Array(1))[0];
+    // An empty bitfield means every piece.
+    const swarm = new Swarm(made.torrent, false, new Uint8Array(0), true, seed, this.peerId);
+    const leaf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+    const ctx: Ctx = {
+      infohash: made.infohash,
+      swarm,
+      files: swarm.files() as FileInfo[],
+      pieceLength: swarm.pieceLength(),
+      urls: [],
+      waiters: new Map(),
+      http: new Map(),
+      sources: Array.from({ length: swarm.pieceCount() }, () => "stored"),
+      channels: new Map(),
+      labels: new Map(),
+      nodes: new Set(),
+      browserPeers: new Set(),
+      nodeOrigins: new Map(),
+      published: new Set(),
+      sourceFiles: (swarm.files() as FileInfo[]).map((f) => files.find((file) => file.name === leaf(f.path))!),
+    };
+    this.swarms.set(made.infohash, Promise.resolve(ctx));
+    this.open_.set(made.infohash, ctx);
+    return made;
+  }
+
+  /**
+   * Seeds a published torrent to each server's node until that node holds
+   * every piece; `onPublished` reports each origin once its node is complete.
+   */
+  async seedTo(infohash: string, origins: string[], onPublished: (origin: string) => void) {
+    const ctx = await this.swarm(infohash);
+    ctx.onPublished = onPublished;
+    for (const origin of origins) {
+      (async () => {
+        // The node pins after reading the post from its server's feed.
+        for (let wait = 100; ; wait = Math.min(wait * 2, 1000)) {
+          const status = await fetch(`${origin}/media/${infohash}.json`, { cache: "no-store" }).catch(() => undefined);
+          if (status?.ok) break;
+          await new Promise((r) => setTimeout(r, wait));
+        }
+        const contact = (await (await fetch(`${origin}/media/node.json`)).json()) as Contact;
+        ctx.nodeOrigins.set(contact.key, origin);
+        await this.joinNode(ctx, contact);
+      })().catch((error) => console.warn("seeding to", origin, error));
+    }
   }
 
   private ask(msg: StorageRequest & { id: number }, transfer: Transferable[] = []): Promise<StorageReply> {
@@ -144,6 +224,8 @@ export class Owner {
   }
 
   private async read(infohash: string, file: number, offset: number, length: number): Promise<ArrayBuffer> {
+    const source = this.open_.get(infohash)?.sourceFiles?.[file];
+    if (source) return source.slice(offset, offset + length).arrayBuffer();
     const reply = await this.ask({ op: "read", id: this.nextStorage++, infohash, file, offset, length });
     if ("error" in reply) throw new Error(reply.error);
     return (reply as { data: ArrayBuffer }).data;
@@ -225,6 +307,8 @@ export class Owner {
       labels: new Map(),
       nodes: new Set(),
       browserPeers: new Set(),
+      nodeOrigins: new Map(),
+      published: new Set(),
     };
     const duration = this.durations.get(infohash);
     const durationFile = duration ? ctx.files.findIndex((f) => f.path === duration.path) : -1;
@@ -502,6 +586,16 @@ export class Owner {
         if (ev.name === "hm_signal" && ctx.labels.get(ev.peer)?.startsWith("node:")) this.onSignal(ctx, ev.peer, ev.payload);
         if (ev.name === "hm_dht" && ctx.labels.get(ev.peer)?.startsWith("node:")) this.onDht(ctx, ev.payload);
         break;
+      case "peerSeed": {
+        const label = ctx.labels.get(ev.peer) ?? "";
+        const key = [...ctx.nodeOrigins.keys()].find((k) => label === `node:${k.slice(0, 8)}`);
+        const origin = key && ctx.nodeOrigins.get(key);
+        if (origin && !ctx.published.has(origin)) {
+          ctx.published.add(origin);
+          ctx.onPublished?.(origin);
+        }
+        break;
+      }
       case "peerReady": {
         // Ask the first node that speaks hm_dht for the author's list.
         const author = this.authors.get(ctx.infohash);

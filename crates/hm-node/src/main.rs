@@ -44,6 +44,10 @@ pub struct Args {
     /// Do not serve the HTTP web seed (peers and .torrent files only).
     #[arg(long)]
     no_web_seed: bool,
+    /// Proxy every path outside `/media/*` to this origin (the Polycentric
+    /// server), so one origin serves both, as the production reverse proxy does.
+    #[arg(long)]
+    upstream: Option<String>,
     /// Static files served at `/` (the demo page).
     #[arg(long)]
     web: Option<PathBuf>,
@@ -132,7 +136,14 @@ async fn main() -> Result<()> {
         tcp: advertise.iter().map(|ip| SocketAddr::new(*ip, tcp_addr.port()).to_string()).collect(),
     });
     let public = args.public_url.clone().unwrap_or_else(|| format!("http://{}", args.listen));
-    let state = Arc::new(http::AppState { node, public, contact, web_seed: !args.no_web_seed });
+    let state = Arc::new(http::AppState {
+        node,
+        public,
+        contact,
+        web_seed: !args.no_web_seed,
+        upstream: args.upstream.as_deref().map(|u| u.trim_end_matches('/').to_owned()),
+        http: reqwest::Client::new(),
+    });
     let http_listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(http = %http_listener.local_addr()?, tcp = %tcp_addr, rtc = ?listener.as_ref().map(Listener::port), torrents, "hm-node listening");
     axum::serve(http_listener, http::router(state, args.web)).await?;
