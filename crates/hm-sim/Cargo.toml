@@ -1,0 +1,10 @@
+[package]
+name = "hm-sim"
+description = "Deterministic churn simulator: hundreds of peers running the real hm-core over a modeled network."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hm-core = { path = "../hm-core" }

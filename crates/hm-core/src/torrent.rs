@@ -83,6 +83,9 @@ pub struct Config {
     pub server_horizon_ms: u64,
     /// Bytes buffered for the head and the tail of an opened file.
     pub edge_bytes: u64,
+    /// While streaming, pieces replicated rarest-first in the background at
+    /// once (0 turns it off, as on metered connections).
+    pub replicate: usize,
 }
 
 impl Default for Config {
@@ -101,6 +104,7 @@ impl Default for Config {
             web_seed_always: false,
             server_horizon_ms: 8000,
             edge_bytes: 512 * 1024,
+            replicate: 8,
         }
     }
 }
@@ -200,7 +204,7 @@ pub struct Torrent {
     http: Vec<HttpReq>,
     next_http: u64,
     buffers: HashMap<u32, PieceBuf>,
-    awaiting_hash: HashSet<u32>,
+    awaiting_hash: std::collections::BTreeSet<u32>,
     hash_requests: HashMap<(usize, u64), PeerId>,
     streams: HashMap<u64, Stream>,
     playheads: HashMap<usize, (u64, u64)>,
@@ -208,6 +212,7 @@ pub struct Torrent {
     events: VecDeque<Event>,
     dirty: Vec<u32>,
     last_choke: u64,
+    last_rate: u64,
     last_optimistic: u64,
     optimistic: Option<PeerId>,
     rng: u64,
@@ -220,7 +225,8 @@ impl Torrent {
     pub fn new(meta: Metainfo, have: Bitfield, config: Config) -> Self {
         let n = meta.info.total_pieces();
         let sizes = (0..n).map(|p| meta.info.piece_size(p) as u32).collect();
-        let picker = Picker::new(sizes, have, config.fetch, config.seed);
+        let mut picker = Picker::new(sizes, have, config.fetch, config.seed);
+        picker.replicate = config.replicate;
         let completed = picker.complete();
         let rng = config.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         Self {
@@ -233,7 +239,7 @@ impl Torrent {
             http: Vec::new(),
             next_http: 1,
             buffers: HashMap::new(),
-            awaiting_hash: HashSet::new(),
+            awaiting_hash: std::collections::BTreeSet::new(),
             hash_requests: HashMap::new(),
             streams: HashMap::new(),
             playheads: HashMap::new(),
@@ -241,6 +247,7 @@ impl Torrent {
             events: VecDeque::new(),
             dirty: Vec::new(),
             last_choke: 0,
+            last_rate: 0,
             last_optimistic: 0,
             optimistic: None,
             rng,
@@ -256,6 +263,24 @@ impl Torrent {
     pub fn have(&self) -> &Bitfield {
         self.picker.have()
     }
+    /// Pending blocks of `piece`: whether each holder is a server, its queue
+    /// length, and the request's age (for diagnostics).
+    pub fn pending_detail(&self, piece: u32, now: u64) -> Vec<(bool, usize, u64, bool)> {
+        self.picker
+            .pending(piece)
+            .into_iter()
+            .map(|(_, first, dup, at)| {
+                let peer = self.peers.get(first as usize).and_then(|p| p.as_ref());
+                (peer.is_some_and(|p| p.server), peer.map_or(0, |p| p.requests.len()), now.saturating_sub(at), dup != u32::MAX)
+            })
+            .collect()
+    }
+
+    /// Whether blocks of `piece` are requested and pending.
+    pub fn piece_in_flight(&self, piece: u32) -> bool {
+        self.picker.in_flight(piece)
+    }
+
     pub fn have_piece(&self, piece: u32) -> bool {
         self.picker.have().get(piece as usize)
     }
@@ -602,9 +627,13 @@ impl Torrent {
         }
         let (key, seed) = (peer.key, peer.seed);
         let server = peer.server.then_some(self.config.server_horizon_ms);
+        // When a block asked for now would arrive: the queue ahead of it at the
+        // peer's rate (a peer not yet measured is assumed to manage the stream's rate).
+        let rate = if peer.down_rate == 0 { self.config.default_byterate.max(1) } else { peer.down_rate };
+        let eta = (peer.requests.len() as u64 + 1) * BLOCK as u64 * 1000 / rate;
         let bits = std::mem::take(&mut self.peers[id.slot() as usize].as_mut().unwrap().bits);
         let mut blocks = Vec::new();
-        self.picker.pick(key, &bits, seed, server, want, now, &mut blocks);
+        self.picker.pick(key, &bits, seed, server, eta, want, now, &mut blocks);
         let peer = self.peers[id.slot() as usize].as_mut().unwrap();
         peer.bits = bits;
         for b in &blocks {
@@ -1186,15 +1215,19 @@ impl Torrent {
     /// Drives timers: choking, request timeouts, keep-alives and web seeds.
     pub fn tick(&mut self, now: u64) {
         self.now = now;
-        if now >= self.last_choke + CHOKE_INTERVAL_MS {
-            let elapsed = (now - self.last_choke).max(1);
-            self.last_choke = now;
+        // Rates: an average over seconds, updated every tick.
+        let elapsed = now.saturating_sub(self.last_rate).max(1);
+        if elapsed >= 1000 {
+            self.last_rate = now;
             for peer in self.peers.iter_mut().flatten() {
                 peer.down_rate = (peer.down_rate + peer.down_interval * 1000 / elapsed) / 2;
                 peer.up_rate = (peer.up_rate + peer.up_interval * 1000 / elapsed) / 2;
                 peer.down_interval = 0;
                 peer.up_interval = 0;
             }
+        }
+        if now >= self.last_choke + CHOKE_INTERVAL_MS {
+            self.last_choke = now;
             self.rechoke(now);
         }
         let mut timed_out = Vec::new();

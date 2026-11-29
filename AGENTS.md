@@ -32,6 +32,7 @@ This repository is standalone. It decorates Harbor and is not a fork: the engine
 | `crates/hm-node` | The seeder binary. |
 | `crates/hm` | The `hm` command: `make`, `publish`, `seed`. |
 | `crates/hm-wasm` | wasm-bindgen wrapper of `hm-core` for the browser. |
+| `crates/hm-sim` | The deterministic churn simulator (D6); `docs/sim.md` holds its model, results and the tuning they drove. |
 | `crates/hm-polycentric` | The subset of Polycentric's v2 protos harbor-media reads and writes (posts carrying `Media`, feed and post requests) and gRPC-web framing. |
 | `web/` | Browser package (owner window, service worker, storage worker), demo page and Playwright checks. |
 | `scripts/hm` | The command wrapper for building, demos and checks. |

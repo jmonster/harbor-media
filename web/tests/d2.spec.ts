@@ -13,6 +13,8 @@ test("killing the web seed doesn't stop playback: pieces keep coming over WebRTC
 
   // Kill the server holding the web seed (and its node); the page is already loaded.
   process.kill(webSeedPid, "SIGKILL");
+  // Once the browser notices the session is gone, nothing more can arrive from that node.
+  await waitFor(page, () => ((window as any).harborMedia.snapshot()?.peers ?? []).length === 1);
   const before: (string | null)[] = await page.evaluate(() => (window as any).harborMedia.snapshot().sources);
 
   await page.evaluate(() => document.querySelector("video")!.play());

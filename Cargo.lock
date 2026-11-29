@@ -1308,6 +1308,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hm-sim"
+version = "0.1.0"
+dependencies = [
+ "hm-core",
+]
+
+[[package]]
 name = "hm-wasm"
 version = "0.1.0"
 dependencies = [
