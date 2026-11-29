@@ -9,6 +9,10 @@ rust-version.workspace = true
 [dependencies]
 hm-core = { path = "../hm-core" }
 hm-net = { path = "../hm-net" }
+hm-polycentric = { path = "../hm-polycentric" }
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false }
+tokio-postgres = "0.7"
 anyhow = "1"
 axum = "0.8"
 bytes = "1"

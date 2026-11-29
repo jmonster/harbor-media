@@ -14,7 +14,17 @@ export type RangeControl = { type: "pull" } | { type: "cancel" };
 /** Pages ↔ owner on the `harbor-media` BroadcastChannel. */
 export type Broadcast =
   | { type: "playhead"; infohash: string; path: string; time: number; duration: number }
-  | { type: "watch"; infohash: string; origin: string; nodes?: string[]; fetchAll?: boolean }
+  | {
+      type: "watch";
+      infohash: string;
+      origin: string;
+      nodes?: string[];
+      fetchAll?: boolean;
+      /** The info dictionary from a signed post: the swarm opens from it when no `.torrent` is reachable. */
+      info?: Uint8Array;
+      /** Duration of a file, from the post, so deadlines are right before the player knows it. */
+      duration?: { path: string; ms: number };
+    }
   /** A window became the owner: pages say again what they watch. */
   | { type: "owner-ready" }
   | { type: "piece"; infohash: string; piece: number; source: string }

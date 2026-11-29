@@ -32,6 +32,7 @@ This repository is standalone. It decorates Harbor and is not a fork: the engine
 | `crates/hm-node` | The seeder binary. |
 | `crates/hm` | The `hm` command: `make`, `publish`, `seed`. |
 | `crates/hm-wasm` | wasm-bindgen wrapper of `hm-core` for the browser. |
+| `crates/hm-polycentric` | The subset of Polycentric's v2 protos harbor-media reads and writes (posts carrying `Media`, feed and post requests) and gRPC-web framing. |
 | `web/` | Browser package (owner window, service worker, storage worker), demo page and Playwright checks. |
 | `scripts/hm` | The command wrapper for building, demos and checks. |
 
@@ -44,6 +45,8 @@ This repository is standalone. It decorates Harbor and is not a fork: the engine
 | `scripts/hm demo <milestone>` | Run a milestone's demo; prints the URL. |
 | `scripts/hm check <milestone>` | Run a milestone's automated check (Playwright in Google Chrome and WebKit; D2 also runs `scripts/libtorrent-interop.py` with Homebrew's `libtorrent-rasterbar` under `python3.15`). |
 | `scripts/hm test native` | Every native crate's tests. |
+
+D4 runs real Polycentric servers built from the sibling clone `../polycentric` (its `Media` proto change, the identity tool's `post` command and `HARBOR_LISTEN` live there) over a scratch Postgres 18 cluster from Homebrew (`postgresql@18`). The servers get placeholder blob-store settings; media posts carry no blobs. `hm publish` posts through `polycentric-identity` (Polycentric's own event construction and signing) and seeds to each server's node until a `have` completes its bitfield.
 
 Browser checks drive Google Chrome (Playwright's Chromium lacks H.264/AAC) and Playwright's WebKit, each page in its own persistent profile (WebKit offers OPFS only outside ephemeral sessions). Page state for checks comes from `window.harborMedia.snapshot()`, which is synchronous: Playwright's `waitForFunction` does not await async predicates.
 

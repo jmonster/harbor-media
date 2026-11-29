@@ -64,6 +64,8 @@ pub enum NodeEvent {
     PeerReady { infohash: Hash, conn: u64, label: String, extensions: Vec<String>, peer_id: [u8; 20] },
     Extension { infohash: Hash, conn: u64, name: String, payload: Bytes },
     PeerClosed { infohash: Hash, conn: u64 },
+    /// A peer's bitfield became complete.
+    PeerSeed { infohash: Hash, conn: u64, label: String },
 }
 
 /// A torrent as other tasks see it.
@@ -436,9 +438,20 @@ impl Actor {
                         let _ = self.events.send(NodeEvent::Extension { infohash: ih, conn: id, name, payload: Bytes::from(payload) });
                     }
                 }
+                Event::PeerSeed { peer } => {
+                    if let Some(id) = self.conn_of(ih, peer) {
+                        let label = self.conns[&id].conn.label.clone();
+                        let _ = self.events.send(NodeEvent::PeerSeed { infohash: ih, conn: id, label });
+                    }
+                }
                 Event::Complete => {
                     let have = e.t.have().clone();
                     e.have_dirty = false;
+                    // The piece layers are known now: serve the full .torrent.
+                    e.meta = Arc::new(e.t.meta().clone());
+                    if let Some(v) = self.shared.torrents.write().unwrap().get_mut(&ih) {
+                        v.meta = e.meta.clone();
+                    }
                     let _ = self.config.store.save_torrent(e.t.meta());
                     let _ = self.config.store.save_have(&ih, &have);
                     let _ = self.events.send(NodeEvent::Complete { infohash: ih });

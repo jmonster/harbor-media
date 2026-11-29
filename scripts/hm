@@ -81,8 +81,75 @@ start_node() {
   done
   echo "hm-node $name did not start; see $dir/node.log" >&2; return 1
 }
+POLY_BIN="${POLY_BIN:-$HM_TMP/../polycentric/target/release}"
+PG_BIN=/opt/homebrew/opt/postgresql@18/bin
+PG_PORT=55432
+
+# Builds the Polycentric server, its migrations and identity tool from the sibling clone.
+build_polycentric() {
+  (cd ../polycentric && CARGO_TARGET_DIR="$HM_TMP/../polycentric/target" cargo build --release -p server -p server-migration -p polycentric-identity)
+}
+
+# A fresh Postgres cluster in scratch with one database per Polycentric server and node.
+start_postgres() {
+  local dir="$HM_TMP/pg"
+  "$PG_BIN/pg_ctl" -D "$dir" stop -m fast >/dev/null 2>&1 || true
+  rm -rf "$dir"
+  LC_ALL=en_US.UTF-8 "$PG_BIN/initdb" -D "$dir" -U postgres --auth=trust >/dev/null
+  LC_ALL=en_US.UTF-8 "$PG_BIN/pg_ctl" -D "$dir" -o "-p $PG_PORT -k $HM_TMP" -l "$dir.log" -w start >/dev/null
+  STOP_PG="$dir"
+  for db in polycentric_a polycentric_b harbor_media_a harbor_media_b; do "$PG_BIN/createdb" -h 127.0.0.1 -p $PG_PORT -U postgres "$db"; done
+  for db in polycentric_a polycentric_b; do
+    HARBOR_DATABASE_URL="postgres://postgres@127.0.0.1:$PG_PORT/$db" "$POLY_BIN/server-migration" fresh >/dev/null
+  done
+}
+
+# start_polycentric <name a|b> <port>
+start_polycentric() {
+  local name="$1" port="$2"
+  mkdir -p "$HM_TMP/poly"
+  HARBOR_LISTEN="127.0.0.1:$port" HARBOR_DATABASE_URL="postgres://postgres@127.0.0.1:$PG_PORT/polycentric_$name" \
+    HARBOR_SERVER_NAME="http://127.0.0.1:$port" HARBOR_ALLOW_HOSTS="http://127.0.0.1:$port" \
+    HARBOR_CONTENT_BLOB_OS_BUCKET=unused HARBOR_CONTENT_BLOB_OS_ENDPOINT=http://127.0.0.1:9 HARBOR_CONTENT_BLOB_OS_ACCESS_KEY=unused \
+    HARBOR_CONTENT_BLOB_OS_SECRET_KEY=unused HARBOR_CONTENT_BLOB_OS_FORCE_PATH_STYLE=true RUST_LOG=warn \
+    "$POLY_BIN/server" > "$HM_TMP/poly/$name.log" 2>&1 &
+  PIDS+=("$!")
+  for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$port/" && return 0; sleep 0.1; done
+  echo "Polycentric $name did not start; see $HM_TMP/poly/$name.log" >&2; return 1
+}
+
+# start_pinning_node <name> <http> <tcp> <rtc> <polycentric port> [hm-node args]: an empty node pinning from its server.
+start_pinning_node() {
+  local name="$1" http="$2" tcp="$3" rtc="$4" poly="$5"; shift 5
+  local dir="$HM_TMP/nodes/$name" db; db="harbor_media_$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
+  rm -rf "$dir"; mkdir -p "$dir"
+  "$BIN/hm-node" --store "$dir/store" --listen "127.0.0.1:$http" --tcp "127.0.0.1:$tcp" --rtc "127.0.0.1:$rtc" \
+    --polycentric "http://127.0.0.1:$poly" --database "postgres://postgres@127.0.0.1:$PG_PORT/$db" "$@" > "$dir/node.log" 2>&1 &
+  PIDS+=("$!")
+  printf -v "NODE_${name}_PID" '%s' "$!"
+  for _ in $(seq 50); do curl -sf "http://127.0.0.1:$http/media/node.json" -o /dev/null && return 0; sleep 0.1; done
+  echo "hm-node $name did not start; see $dir/node.log" >&2; return 1
+}
+
+# D4: Postgres, two Polycentric servers, two pinning nodes; publishes the fixture. Sets POST, INFOHASH.
+start_d4() {
+  local base="$1"
+  start_postgres
+  start_polycentric a $((base + 1)); start_polycentric b $((base + 2))
+  start_pinning_node A $((base + 81)) $((base + 91)) $((base + 92)) $((base + 1)) --web "$WEB_OUT"
+  start_pinning_node B $((base + 82)) $((base + 93)) $((base + 94)) $((base + 2))
+  local pub="$HM_TMP/publisher"; rm -rf "$pub"; mkdir -p "$pub"
+  "$POLY_BIN/polycentric-identity" --dir "$pub/identity" create >/dev/null
+  "$BIN/hm" publish "$(fixture_video)" --text "A test clip" --identity "$pub/identity" --polycentric-identity "$POLY_BIN/polycentric-identity" \
+    --server "http://127.0.0.1:$((base + 1)),http://127.0.0.1:$((base + 81))" --server "http://127.0.0.1:$((base + 2)),http://127.0.0.1:$((base + 82))" \
+    --store "$pub/store" | tee "$pub/publish.out"
+  POST="$(sed -n 's/^post \([0-9a-f]*\) 2 \([0-9]*\)$/\1\/\2/p' "$pub/publish.out")"
+  INFOHASH="$(sed -n 's/^Published \([0-9a-f]\{64\}\)$/\1/p' "$pub/publish.out")"
+}
+
 PIDS=()
-trap 'for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null; done; true' EXIT
+STOP_PG=""
+trap 'for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null; done; [[ -n "$STOP_PG" ]] && "$PG_BIN/pg_ctl" -D "$STOP_PG" stop -m fast >/dev/null 2>&1; true' EXIT
 
 playwright() {
   (cd web && HM_TMP="$HM_TMP" npx playwright test "$@")
@@ -108,6 +175,11 @@ case "${1:-}" in
         echo "D2: open http://127.0.0.1:8080/?t=$INFOHASH&path=$MEDIA_PATH&nodes=http://127.0.0.1:8090"
         echo "    then stop the web seed: kill $NODE_A_PID"
         wait ;;
+      d4)
+        build_polycentric
+        start_d4 8000
+        echo "D4: open http://127.0.0.1:8081/?post=$POST&server=http://127.0.0.1:8001"
+        wait ;;
       d3)
         start_node A 8080 6881 6882 --web "$WEB_OUT"
         echo "D3: open http://127.0.0.1:8080/?t=$INFOHASH&path=$MEDIA_PATH&fetch=all in one browser,"
@@ -129,6 +201,21 @@ case "${1:-}" in
           kill "$NODE_A_PID" "$NODE_B_PID" 2>/dev/null || true
           wait "$NODE_A_PID" "$NODE_B_PID" 2>/dev/null || true
         done ;;
+      d4)
+        build_polycentric
+        start_d4 18000
+        grep -q "^Published to http://127.0.0.1:18001$" "$HM_TMP/publisher/publish.out"
+        grep -q "^Published to http://127.0.0.1:18002$" "$HM_TMP/publisher/publish.out"
+        for node in 18081 18082; do
+          status="$(curl -sf "http://127.0.0.1:$node/media/$INFOHASH.json")"
+          [[ "$status" == '{"pieces":540,"have":540}' ]] || { echo "node $node holds $status" >&2; exit 1; }
+        done
+        for db in harbor_media_a harbor_media_b; do
+          row="$("$PG_BIN/psql" -h 127.0.0.1 -p $PG_PORT -U postgres -d "$db" -Atc "select encode(infohash, 'hex'), identity || '/' || sequence, bytes, complete from media")"
+          [[ "$row" == "$INFOHASH|$POST|$(stat -f %z "$(fixture_video)")|t" ]] || { echo "index $db: $row" >&2; exit 1; }
+          echo "index $db: $row"
+        done
+        HM_BASE="http://127.0.0.1:18081" HM_POST="$POST" HM_SERVER="http://127.0.0.1:18001" HM_INFOHASH="$INFOHASH" playwright tests/d4.spec.ts "${@:3}" ;;
       d3)
         for project in chromium webkit; do
           start_node A 18080 16881 16882 --web "$WEB_OUT"

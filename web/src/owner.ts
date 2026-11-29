@@ -82,6 +82,8 @@ export class Owner {
   private open_ = new Map<string, Ctx>();
   private origins = new Map<string, string>();
   private nodeOrigins = new Map<string, string[]>();
+  private infos = new Map<string, Uint8Array>();
+  private durations = new Map<string, { path: string; ms: number }>();
   private sessions = new Map<string, Promise<DirectSession>>();
   /** RTCPeerConnections this page created. */
   connectionsCreated = 0;
@@ -138,6 +140,8 @@ export class Owner {
       this.origins.set(msg.infohash, msg.origin);
       const known = this.swarms.has(msg.infohash);
       if (msg.nodes) this.nodeOrigins.set(msg.infohash, msg.nodes);
+      if (msg.info) this.infos.set(msg.infohash, msg.info);
+      if (msg.duration) this.durations.set(msg.infohash, msg.duration);
       this.swarm(msg.infohash).then((ctx) => {
         // A range request may have opened the swarm before this message arrived.
         if (known) for (const origin of msg.nodes ?? []) this.discoverNode(ctx, origin);
@@ -184,9 +188,14 @@ export class Owner {
       probe.free();
       torrent ??= bytes;
     }
-    if (!torrent) throw new Error("Torrent not found");
+    const info = this.infos.get(infohash);
+    if (!torrent && !info) throw new Error("Torrent not found");
     const seed = crypto.getRandomValues(new Uint32Array(1))[0];
-    const swarm = new Swarm(torrent, false, stored.bits ? new Uint8Array(stored.bits) : undefined, true, seed, this.peerId);
+    // From the post's info dictionary alone, piece layers come from peers' hash messages.
+    const swarm = torrent
+      ? new Swarm(torrent, false, stored.bits ? new Uint8Array(stored.bits) : undefined, true, seed, this.peerId)
+      : new Swarm(info!, true, stored.bits ? new Uint8Array(stored.bits) : undefined, true, seed, this.peerId);
+    if (!urls.length && info) urls = [`${origin}/media/${infohash}/`];
     if (swarm.infohash() !== infohash) throw new Error("Stored torrent has another infohash");
     const ctx: Ctx = {
       infohash,
@@ -202,6 +211,9 @@ export class Owner {
       nodes: new Set(),
       browserPeers: new Set(),
     };
+    const duration = this.durations.get(infohash);
+    const durationFile = duration ? ctx.files.findIndex((f) => f.path === duration.path) : -1;
+    if (duration && durationFile >= 0 && duration.ms > 0) swarm.setByterate(durationFile, (ctx.files[durationFile].length * 1000) / duration.ms);
     for (let i = 0; i < urls.length; i++) swarm.addWebSeed(now());
     this.pump(ctx);
     for (const nodeOrigin of [origin, ...(this.nodeOrigins.get(infohash) ?? [])]) this.discoverNode(ctx, nodeOrigin);

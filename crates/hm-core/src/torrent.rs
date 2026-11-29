@@ -51,6 +51,8 @@ pub enum Event {
     Extension { peer: PeerId, name: String, payload: Vec<u8> },
     /// Every piece is verified.
     Complete,
+    /// A peer's bitfield became complete (for a publisher, "Published").
+    PeerSeed { peer: PeerId },
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +495,10 @@ impl Torrent {
                 let peer = self.peer(id).unwrap();
                 if peer.bits.set(p as usize) {
                     peer.counted = true;
+                    if peer.bits.all() {
+                        self.events.push_back(Event::PeerSeed { peer: id });
+                    }
+                    let peer = self.peer(id).unwrap();
                     if peer.server {
                         peer.seed = peer.bits.all();
                     } else if peer.bits.all() {
@@ -518,6 +524,9 @@ impl Torrent {
                 peer.bits = bits.clone();
                 if !peer.server {
                     self.picker.peer_bitfield(&bits);
+                }
+                if bits.all() {
+                    self.events.push_back(Event::PeerSeed { peer: id });
                 }
                 self.update_interest(id);
             }
@@ -774,10 +783,12 @@ impl Torrent {
         }
     }
 
+    /// Tells every peer, seeds included: a publisher learns from these that
+    /// a server holds the whole torrent.
     fn broadcast_have(&mut self, piece: u32) {
         for slot in 0..self.peers.len() {
             let Some(peer) = self.peers[slot].as_mut() else { continue };
-            if peer.remote.is_none() || peer.bits.get(piece as usize) {
+            if peer.remote.is_none() {
                 continue;
             }
             Message::Have(piece).encode(&mut peer.out);

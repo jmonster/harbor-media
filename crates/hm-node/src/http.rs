@@ -133,6 +133,17 @@ async fn node_json(State(lib): State<Arc<Library>>) -> Response {
 }
 
 async fn media(State(lib): State<Arc<Library>>, method: Method, Path(rest): Path<String>, headers: HeaderMap) -> Response {
+    if let Some(hex) = rest.strip_suffix(".json") {
+        // How much of a torrent this node holds: a seeder is complete when have == pieces.
+        let Some(ih) = metainfo::parse_hex::<32>(hex) else { return status(StatusCode::NOT_FOUND) };
+        let Some(view) = lib.node.view(&ih) else { return status(StatusCode::NOT_FOUND) };
+        let body = format!("{{\"pieces\":{},\"have\":{}}}", view.have.len(), view.have.count());
+        let mut r = Response::new(Body::from(body));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        cors(r.headers_mut());
+        return r;
+    }
     if let Some(hex) = rest.strip_suffix(".torrent") {
         let Some(ih) = metainfo::parse_hex::<32>(hex) else { return status(StatusCode::NOT_FOUND) };
         let Some(view) = lib.node.view(&ih) else { return status(StatusCode::NOT_FOUND) };

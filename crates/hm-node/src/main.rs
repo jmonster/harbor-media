@@ -1,6 +1,7 @@
 //! `hm-node`: seeds Harbor media beside a Polycentric server.
 
 mod http;
+mod pin;
 mod signal;
 
 use std::net::{IpAddr, SocketAddr};
@@ -45,6 +46,15 @@ pub struct Args {
     /// Static files served at `/` (the demo page).
     #[arg(long)]
     web: Option<PathBuf>,
+    /// The Polycentric server this node runs beside: its posts' media are pinned.
+    #[arg(long)]
+    polycentric: Option<String>,
+    /// Postgres for the media index (required with --polycentric).
+    #[arg(long)]
+    database: Option<String>,
+    /// Bytes of media pinned per identity.
+    #[arg(long, default_value_t = 50 << 30)]
+    quota: u64,
     /// Peers unchoked at once per torrent.
     #[arg(long, default_value_t = 16)]
     upload_slots: usize,
@@ -67,6 +77,17 @@ async fn main() -> Result<()> {
     });
     let torrents = node.load_store(Fetch::Everything).await?;
     signal::spawn(node.clone());
+    if let Some(polycentric) = &args.polycentric {
+        let database = args.database.as_deref().ok_or_else(|| anyhow::anyhow!("--polycentric needs --database"))?;
+        pin::Pinner {
+            node: node.clone(),
+            polycentric: polycentric.trim_end_matches('/').to_owned(),
+            quota: args.quota,
+            db: pin::connect(database).await?,
+            http: reqwest::Client::new(),
+        }
+        .spawn();
+    }
     let tcp_addr = tcp::listen(node.clone(), args.tcp).await?;
     let listener = if args.no_rtc {
         None

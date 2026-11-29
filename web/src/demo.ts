@@ -1,10 +1,14 @@
 /** The demo page: one video played through the service worker, with a map of where each piece came from. */
 import { startHarborMedia } from "./client";
+import init, { getPostRequest, parsePost } from "./wasm/hm_wasm.js";
 import { type Broadcast, CHANNEL } from "./protocol";
 
 const params = new URLSearchParams(location.search);
-const infohash = params.get("t") ?? "";
-const path = params.get("path") ?? "";
+let infohash = params.get("t") ?? "";
+let path = params.get("path") ?? "";
+/** `?post=<identity>/<sequence>&server=<Polycentric server>`: everything else comes from the post. */
+const postRef = params.get("post");
+const server = params.get("server") ?? location.origin;
 const origin = params.get("origin") ?? location.origin;
 const nodes = (params.get("nodes") ?? "").split(",").filter(Boolean);
 
@@ -53,12 +57,38 @@ let started: Awaited<ReturnType<typeof startHarborMedia>> | undefined;
   snapshot: () => started?.owner()?.snapshot(infohash),
 };
 
+type PostFile = { path: string; role: string; mimeType: string; durationMs: number };
+type MediaPost = { identity: string; sequence: number; text: string; infohash: string; info: Uint8Array; files: PostFile[] };
+let post: MediaPost | undefined;
+if (postRef) {
+  await init();
+  const [identity, sequence] = postRef.split("/");
+  const response = await fetch(`${server}/polycentric.v2.FeedsService/GetPost`, {
+    method: "POST",
+    headers: { "content-type": "application/grpc-web+proto", "x-grpc-web": "1" },
+    body: getPostRequest(identity, Number(sequence)) as Uint8Array<ArrayBuffer>,
+  });
+  post = parsePost(new Uint8Array(await response.arrayBuffer())) as MediaPost;
+  const file = post.files.find((f) => f.role === "stream") ?? post.files.find((f) => f.role === "original")!;
+  infohash = post.infohash;
+  path = file.path;
+}
+(window as any).harborMedia.post = () => post && { identity: post.identity, sequence: post.sequence, infohash: post.infohash, files: post.files };
+
 if (!infohash || !path) {
-  status.textContent = "Open with ?t=<infohash>&path=<file path>";
+  status.textContent = "Open with ?t=<infohash>&path=<file path>, or ?post=<identity>/<sequence>&server=<server>";
 } else {
   status.textContent = "Starting…";
   started = await startHarborMedia({ worker: "/sw.js", storage: "/storage.js" });
-  started.watch({ infohash, origin, nodes, fetchAll: params.get("fetch") === "all" });
+  const file = post?.files.find((f) => f.path === path);
+  started.watch({
+    infohash,
+    origin,
+    nodes,
+    fetchAll: params.get("fetch") === "all",
+    info: post?.info,
+    duration: file?.durationMs ? { path, ms: file.durationMs } : undefined,
+  });
   video.src = `/media/${infohash}/${path.split("/").map(encodeURIComponent).join("/")}`;
-  status.textContent = `${path} · ${infohash.slice(0, 16)}…`;
+  status.textContent = post ? `${post.text || path} · post ${post.identity.slice(0, 8)}…/${post.sequence} · ${infohash.slice(0, 16)}…` : `${path} · ${infohash.slice(0, 16)}…`;
 }

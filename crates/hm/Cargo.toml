@@ -9,6 +9,10 @@ rust-version.workspace = true
 [dependencies]
 hm-core = { path = "../hm-core" }
 hm-net = { path = "../hm-net" }
+hm-polycentric = { path = "../hm-polycentric" }
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false }
+serde_json = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }

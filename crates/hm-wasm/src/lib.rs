@@ -20,6 +20,47 @@ fn source(s: Source) -> JsValue {
     }
 }
 
+/// A gRPC-web `FeedsService/GetPost` request body.
+#[wasm_bindgen(js_name = getPostRequest)]
+pub fn get_post_request(identity: &str, sequence: f64) -> Vec<u8> {
+    hm_polycentric::grpc_web_request(&hm_polycentric::GetPostRequest { identity: identity.to_owned(), sequence: sequence as u64 })
+}
+
+/// The media post in a gRPC-web `GetPost` response body:
+/// `{identity, sequence, text, infohash, info, files: [{path, role, mimeType, codecs, width, height, durationMs}]}`.
+#[wasm_bindgen(js_name = parsePost)]
+pub fn parse_post(body: &[u8]) -> Result<JsValue, JsError> {
+    use prost::Message;
+    let message = hm_polycentric::grpc_web_message(body).ok_or_else(|| JsError::new("empty response"))?;
+    let response = hm_polycentric::GetPostResponse::decode(message)?;
+    let post = response.candidates.iter().find_map(hm_polycentric::media_post).ok_or_else(|| JsError::new("no media post"))?;
+    let info = Info::parse(&post.media.info)?;
+    let o = Object::new();
+    set(&o, "identity", post.identity.clone());
+    set(&o, "sequence", post.sequence as f64);
+    set(&o, "text", post.text.clone());
+    set(&o, "infohash", metainfo::hex(&info.infohash));
+    set(&o, "info", Uint8Array::from(&post.media.info[..]));
+    let files: Array = post
+        .media
+        .files
+        .iter()
+        .map(|f| {
+            let e = Object::new();
+            set(&e, "path", f.path.clone());
+            set(&e, "role", f.role.clone());
+            set(&e, "mimeType", f.mime_type.clone());
+            set(&e, "codecs", f.codecs.clone());
+            set(&e, "width", f.width);
+            set(&e, "height", f.height);
+            set(&e, "durationMs", f.duration_ms as f64);
+            JsValue::from(e)
+        })
+        .collect();
+    set(&o, "files", files);
+    Ok(o.into())
+}
+
 #[wasm_bindgen]
 pub struct Swarm {
     t: Torrent,
@@ -250,6 +291,10 @@ impl Swarm {
                 set(&o, "payload", Uint8Array::from(&payload[..]));
             }
             Event::Complete => set(&o, "type", "complete"),
+            Event::PeerSeed { peer } => {
+                set(&o, "type", "peerSeed");
+                set(&o, "peer", peer.0 as f64);
+            }
         }
         o.into()
     }
