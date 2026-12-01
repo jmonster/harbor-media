@@ -47,6 +47,7 @@ This repository is standalone. It decorates Harbor and is not a fork: the engine
 | `scripts/hm demo <milestone>` | Run a milestone's demo; prints the URL. |
 | `scripts/hm check <milestone>` | Run a milestone's automated check (Playwright in Google Chrome and WebKit; D2 also runs `scripts/libtorrent-interop.py` with Homebrew's `libtorrent-rasterbar` under `python3.15`). |
 | `scripts/hm test native` | Every native crate's tests. |
+| `scripts/hm record [dir]` | Record the Harbor web demo as one video of three browsers side by side (`web/tests/record.mjs`): a new account posts a 1 GB video and two viewers play it, each pane with a panel drawn by the recorder from `harborMedia.snapshot()`. Writes `harbor-media-demo.mp4` and its log to `dir` (default `$HM_TMP/recording`). |
 | `scripts/hm safari <milestone>` / `scripts/hm firefox <milestone>` | D1, D2, D4, D5 or D7 in the Safari app (safaridriver) or the installed Firefox (geckodriver, headless) through `web/tests/webdriver.mjs`. |
 
 D4 runs real Polycentric servers built from the sibling clone `../polycentric` (its `Media` proto change, the identity tool's `post` command and `HARBOR_LISTEN` live there) over a scratch Postgres 18 cluster from Homebrew (`postgresql@18`). The servers get placeholder blob-store settings; media posts carry no blobs. `hm publish` posts through `polycentric-identity` (Polycentric's own event construction and signing) and seeds to each server's node until a `have` completes its bitfield.

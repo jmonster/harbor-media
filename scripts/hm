@@ -96,6 +96,17 @@ start_d1() {
   echo "hm-node did not start; see $dir/node.log" >&2; return 1
 }
 
+# A 45-minute, 1 GB MP4: the fixture 30 times over, stream-copied.
+fixture_long() {
+  local out="$FIXTURES/long.mp4" clip; clip="$(fixture_video)"
+  if [[ ! -s "$out" ]]; then
+    for _ in $(seq 30); do printf "file '%s'\n" "$clip"; done > "$FIXTURES/long.txt"
+    ffmpeg -loglevel error -y -f concat -safe 0 -i "$FIXTURES/long.txt" -c copy "$out.partial.mp4"
+    mv "$out.partial.mp4" "$out"
+  fi
+  printf '%s' "$out"
+}
+
 # start_node <name> <http port> <tcp port> <rtc port> [hm-node args]: a node over its own store of the fixture.
 # Sets NODE_<name>_PID and NODE_<name>_KEY.
 start_node() {
@@ -322,6 +333,14 @@ case "${1:-}" in
       *) usage ;;
     esac ;;
   ios-module) build_ios_module ;;
+  record)
+    # One video of three browsers side by side in Harbor web: a new account posts a 1 GB video, two viewers play it.
+    build_native; build_web; build_polycentric
+    out="${2:-$HM_TMP/recording}"
+    clip="$(fixture_long)"
+    start_d7 8000 8100
+    (cd web && HM_TMP="$HM_TMP" HM_HARBOR="http://127.0.0.1:8100/" HM_CLIP="$clip" HM_OUT="$out" \
+      HM_NODES="http://127.0.0.1:8081 http://127.0.0.1:8082" node tests/record.mjs) ;;
   demo)
     build_native; build_web
     case "${2:-}" in
