@@ -9,6 +9,12 @@ A post carries a BitTorrent v2 info dictionary inside its signed Polycentric eve
 - Browsers fetch from seeders over WebRTC Direct and HTTP, and from each other over WebRTC, with offers relayed by a seeder both are connected to.
 - A post deleted on one server plays from the others. With every Polycentric server offline, a browser finds the author's media through the mainline DHT (BEP 44, signed with the author's Polycentric key).
 
+## Demo
+
+![Three browsers in Harbor: the author and two viewers, each with a panel of piece sources and peers](docs/demo.gif)
+
+An 81-second recording of three browsers in Harbor web ([download the video](https://github.com/jmonster/harbor-media/raw/main/docs/demo.mp4), 4 MB). A new account posts a 1 GB video, which its browser seeds to two servers' seeders. Two more browsers play it and seek, and keep playing after the author's tab closes. The panel under each browser is drawn by the recorder from that page's swarm state: a strip coloring every piece by its source, and the bytes exchanged with each seeder and browser. `scripts/hm record` makes the recording.
+
 ## Parts
 
 | Path | What it is |
